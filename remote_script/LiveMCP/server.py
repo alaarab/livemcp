@@ -204,14 +204,19 @@ class LiveMCPServer:
                 {"may_have_completed": False},
             )
 
-        def task():
-            if not response.set_running_or_notify_cancel():
+        def task(step=None):
+            if step is None and not response.set_running_or_notify_cancel():
                 return
             if time.monotonic() >= deadline:
                 response.set_exception(expired())
                 return
             try:
-                response.set_result(handler(self._cs, params))
+                result = step() if step is not None else handler(self._cs, params)
+                if callable(result):
+                    # A handler can return a second step that must run one tick later.
+                    self._cs.schedule_message(1, lambda: task(result))
+                    return
+                response.set_result(result)
             except Exception as e:
                 self.log("Handler error: {0}\n{1}".format(e, traceback.format_exc()))
                 response.set_exception(e)

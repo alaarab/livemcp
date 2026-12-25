@@ -2,8 +2,8 @@ import json
 import sys
 import unittest
 import threading
-from unittest import mock
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -64,6 +64,36 @@ class ServerProtocolTests(unittest.TestCase):
             server.start()
         socket.return_value.close.assert_called_once()
         self.assertFalse(server._running)
+
+    def test_delete_locator_waits_for_playhead_and_checks_target(self):
+        for scenario in ("normal", "moved", "wrong_toggle"):
+            with self.subTest(scenario=scenario):
+                surface = FakeControlSurface()
+                cues = [SimpleNamespace(time=4), SimpleNamespace(time=8)]
+                song = SimpleNamespace(current_song_time=4, cue_points=cues, is_playing=False)
+                surface.song = lambda: song
+                previous = 4
+
+                def schedule(delay, callback):
+                    nonlocal previous
+                    if delay:
+                        previous = song.current_song_time
+                        if scenario == "moved":
+                            song.current_song_time = 10
+                    callback()
+
+                def toggle():
+                    beat = 4 if scenario == "wrong_toggle" else previous
+                    cues.remove(next(cue for cue in cues if cue.time == beat))
+
+                surface.schedule_message = schedule
+                song.set_or_delete_cue = toggle
+                result = LiveMCPServer(surface)._dispatch({
+                    "type": "delete_locator", "params": {"index": 1},
+                })
+                self.assertEqual(result["deleted"], scenario == "normal")
+                if scenario != "wrong_toggle":
+                    self.assertEqual([c.time for c in cues], [4] if scenario == "normal" else [4, 8])
 
     def test_handle_client_processes_multiple_newline_delimited_commands(self):
         server = LiveMCPServer(FakeControlSurface())

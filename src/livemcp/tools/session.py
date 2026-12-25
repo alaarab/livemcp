@@ -1013,10 +1013,8 @@ def create_locator() -> str:
 def delete_locator(index: int) -> str:
     """Delete a cue point (locator) by index.
 
-    Due to Ableton API limitations, deletion may require two calls:
-    1. First call positions the playhead at the cue point's time.
-    2. Second call actually deletes the cue point.
-    Check the 'deleted' field in the response.
+    Moves the playhead to the locator, so playback must be stopped. Check
+    'deleted' in the response. Older remote scripts may require a second call.
 
     Args:
         index: Zero-based index of the cue point to delete.

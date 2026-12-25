@@ -756,13 +756,7 @@ def create_locator(control_surface, params):
 
 
 def delete_locator(control_surface, params):
-    """Delete a cue point (locator) by index.
-
-    IMPORTANT: Ableton's set_or_delete_cue() operates at the playhead position
-    from the *previous* tick. This handler moves the playhead to the cue point's
-    time; a second call will then toggle at that position. For reliable deletion,
-    call set_song_time to the cue's time first, then call delete_locator.
-    """
+    """Position the playhead and defer the toggle until Live's next tick."""
     song = control_surface.song()
     cue_index = params.get("index")
     if cue_index is None:
@@ -775,22 +769,30 @@ def delete_locator(control_surface, params):
     cue = cue_points[cue_index]
     target_time = cue.time
 
-    # Move playhead to the cue's time for the *next* toggle call
+    # A moving playhead would toggle a cue at some other position.
+    if song.is_playing:
+        return {"deleted": False, "time": target_time,
+                "message": "Stop playback before deleting a locator."}
     song.current_song_time = target_time
 
-    # Toggle — this operates at the *previous* playhead position, not target_time
-    before_count = len(cue_points)
-    song.set_or_delete_cue()
-    after_count = len(song.cue_points)
+    def delete_at_target():
+        current = list(song.cue_points)
+        if (song.current_song_time != target_time or cue_index >= len(current)
+                or current[cue_index] != cue or current[cue_index].time != target_time):
+            return {"deleted": False, "time": target_time,
+                    "message": "Playhead or locator changed before deletion."}
 
-    # Check if the intended cue was actually deleted
-    still_exists = any(abs(cp.time - target_time) < 0.001 for cp in song.cue_points)
-    if still_exists and after_count >= before_count:
-        return {"deleted": False, "time": target_time,
-                "message": "Playhead positioned at cue time. Call delete_locator again "
-                           "to delete now that playhead is at the correct position."}
+        song.set_or_delete_cue()
+        remaining = list(song.cue_points)
+        deleted = len(remaining) == len(current) - 1 and not any(
+            point.time == target_time for point in remaining
+        )
+        result = {"deleted": deleted, "time": target_time}
+        if not deleted:
+            result["message"] = "Could not verify locator deletion. Check the cue points."
+        return result
 
-    return {"deleted": True, "time": target_time}
+    return delete_at_target
 
 
 def get_view_state(control_surface, params):
