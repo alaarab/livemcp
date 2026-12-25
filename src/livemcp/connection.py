@@ -13,6 +13,8 @@ HOST = "127.0.0.1"
 PORT = 9877
 RECV_SIZE = 8192
 TIMEOUT = 15.0
+# Max discovery (1s), session, patcher, full list and named fallback (5s each).
+BOX_LIST_TIMEOUT = 22.0
 MAX_RETRIES = 3
 RETRY_DELAY = 1.0
 MESSAGE_TERMINATOR = b"\n"
@@ -76,14 +78,16 @@ class AbletonConnection:
         sock.connect((HOST, PORT))
         return sock
 
-    def _send_payload_unlocked(self, payload: bytes, expected_request_id: int) -> dict:
+    def _send_payload_unlocked(
+        self, payload: bytes, expected_request_id: int, timeout: float = TIMEOUT
+    ) -> dict:
         """Send a framed payload and return the decoded response."""
         if self._socket is None:
             raise ConnectionError("Not connected to Ableton")
         self._socket.sendall(payload + MESSAGE_TERMINATOR)
-        self._socket.settimeout(TIMEOUT)
+        self._socket.settimeout(timeout)
 
-        deadline = time.monotonic() + TIMEOUT
+        deadline = time.monotonic() + timeout
         while MESSAGE_TERMINATOR not in self._recv_buffer:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -193,7 +197,10 @@ class AbletonConnection:
 
                     # Even a failing sendall may already have delivered the command.
                     dispatched = True
-                    response = self._send_payload_unlocked(payload, expected_request_id=request_id)
+                    response = self._send_payload_unlocked(
+                        payload, expected_request_id=request_id,
+                        timeout=BOX_LIST_TIMEOUT if command_type == "list_patcher_boxes" else TIMEOUT,
+                    )
                     if response.get("status") == "error":
                         raise error_from_payload(response.get("error") or response.get("message"))
 

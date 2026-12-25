@@ -43,7 +43,6 @@ var CAPABILITIES = {
 
 var bridgeIds = [];
 var nextBridgeId = 1;
-var presentationModeState = null;
 
 function bang() {
     initializeBridge();
@@ -74,12 +73,19 @@ function bridge_request_json(payloadText) {
 
 function initializeBridge() {
     refreshBridgeIds();
-    if (presentationModeState === null) {
-        var openInPresentation = safePatcherAttr("openinpresentation");
-        if (openInPresentation !== null && openInPresentation !== undefined) {
-            presentationModeState = toInt(openInPresentation) === 1;
-        }
+}
+
+// openinpresentation controls the next open, not the current editor view.
+// Returns null when Max does not report the current view.
+function currentPresentationMode() {
+    var value = safePatcherAttr("presentation");
+    if (value instanceof Array && value.length === 1) {
+        value = value[0];
     }
+    if (value === null || value === undefined) {
+        return null;
+    }
+    return toBoolean(value);
 }
 
 function handleRequest(request) {
@@ -140,7 +146,7 @@ function handleRequest(request) {
     );
 }
 
-function findDeviceSession(params) {
+function findDeviceSession(params, requireSelected) {
     var info = selectedDeviceInfo();
     var requestedSession = params.bridge_session_id;
     var requestedFingerprint = params.device_fingerprint || null;
@@ -154,6 +160,13 @@ function findDeviceSession(params) {
                 "this_device": info.this_device,
                 "selected_device": info.selected_device
             }
+        );
+    }
+    if (requireSelected && !info.selected_device_is_this_device) {
+        throw bridgeError(
+            "max/device-mismatch",
+            "The bridge device is no longer selected in Live.",
+            { "this_device": info.this_device, "selected_device": info.selected_device }
         );
     }
     sessionId = bridgeSessionId(info.this_device);
@@ -209,7 +222,8 @@ function showEditor(params) {
 }
 
 function getCurrentPatcher(params) {
-    var session = validateActiveSession(params);
+    var session = findDeviceSession(params);
+    var mode = currentPresentationMode();
     return {
         "bridge_session_id": session.bridge_session_id,
         "selected_device": session.device_fingerprint,
@@ -218,15 +232,15 @@ function getCurrentPatcher(params) {
         "dirty": safeBooleanPatcherAttr("dirty"),
         "locked": safeBooleanPatcherAttr("bglocked"),
         "window_visible": safeWindowVisible(),
-        "presentation_mode": presentationModeState === true,
-        "box_count": listBoxes().length,
+        "presentation_mode": mode === null ? safeBooleanPatcherAttr("openinpresentation") : mode,
+        "box_count": countBoxes(),
         "patchline_count": listPatchlines().length,
         "capabilities": cloneObject(CAPABILITIES)
     };
 }
 
 function listBoxesResult(params) {
-    var session = validateActiveSession(params);
+    var session = findDeviceSession(params);
     return {
         "bridge_session_id": session.bridge_session_id,
         "boxes": listBoxes()
@@ -234,7 +248,7 @@ function listBoxesResult(params) {
 }
 
 function listNamedBoxesResult(params) {
-    var session = validateActiveSession(params);
+    var session = findDeviceSession(params);
     return {
         "bridge_session_id": session.bridge_session_id,
         "boxes": listNamedBoxes()
@@ -242,7 +256,7 @@ function listNamedBoxesResult(params) {
 }
 
 function getBoxAttrs(params) {
-    var session = validateActiveSession(params);
+    var session = findDeviceSession(params);
     var boxId = requireString(params.box_id, "box_id");
     var obj = resolveBox(boxId);
     if (!obj) {
@@ -256,37 +270,23 @@ function getBoxAttrs(params) {
     };
 }
 
-function setBoxAttrs(params) {
-    var session = validateActiveSession(params);
-    var boxId = requireString(params.box_id, "box_id");
-    var objectAttrs = params.object_attrs || {};
-    var boxAttrs = params.box_attrs || {};
-    var obj = resolveBox(boxId);
+function validateBoxAttrs(objectAttrs, boxAttrs) {
     var key;
-
-    if (!obj) {
-        throw bridgeError("max/box-not-found", "Unknown box id.", { "box_id": boxId });
-    }
-
     for (key in objectAttrs) {
-        if (!objectAttrs.hasOwnProperty(key)) {
-            continue;
-        }
-        if (!OBJECT_ATTR_ALLOWLIST[key]) {
+        if (Object.prototype.hasOwnProperty.call(objectAttrs, key) &&
+                !Object.prototype.hasOwnProperty.call(OBJECT_ATTR_ALLOWLIST, key)) {
             throw bridgeError(
                 "max/unsupported-attr",
                 "Unsupported object attribute.",
                 { "attr": key }
             );
         }
-        setObjectAttr(obj, key, objectAttrs[key]);
     }
-
     for (key in boxAttrs) {
-        if (!boxAttrs.hasOwnProperty(key)) {
+        if (!Object.prototype.hasOwnProperty.call(boxAttrs, key)) {
             continue;
         }
-        if (!BOX_ATTR_ALLOWLIST[key]) {
+        if (!Object.prototype.hasOwnProperty.call(BOX_ATTR_ALLOWLIST, key)) {
             throw bridgeError(
                 "max/unsupported-attr",
                 "Unsupported box attribute.",
@@ -294,9 +294,32 @@ function setBoxAttrs(params) {
             );
         }
         validateAttrValue(key, boxAttrs[key]);
-        obj.setboxattr(key, boxAttrs[key]);
     }
+}
 
+function applyBoxAttrs(obj, objectAttrs, boxAttrs) {
+    var key;
+    for (key in objectAttrs) {
+        if (Object.prototype.hasOwnProperty.call(objectAttrs, key)) {
+            setObjectAttr(obj, key, objectAttrs[key]);
+        }
+    }
+    for (key in boxAttrs) {
+        if (Object.prototype.hasOwnProperty.call(boxAttrs, key)) {
+            obj.setboxattr(key, boxAttrs[key]);
+        }
+    }
+}
+
+function setBoxAttrs(params) {
+    var session = validateActiveSession(params);
+    var boxId = requireString(params.box_id, "box_id");
+    var objectAttrs = params.object_attrs || {};
+    var boxAttrs = params.box_attrs || {};
+    var obj = resolveRequiredBox(boxId);
+
+    validateBoxAttrs(objectAttrs, boxAttrs);
+    applyBoxAttrs(obj, objectAttrs, boxAttrs);
     markDirty();
     return {
         "bridge_session_id": session.bridge_session_id,
@@ -328,21 +351,25 @@ function createBox(params) {
         throw bridgeError("max/invalid-params", "args must be an array.", {});
     }
 
+    validateBoxAttrs(objectAttrs, boxAttrs);
     createArgs = [left, top, classname].concat(args);
     obj = this.patcher.newdefault.apply(this.patcher, createArgs);
-
-    if (boxAttrs.patching_rect) {
-        validateAttrValue("patching_rect", boxAttrs.patching_rect);
-        obj.setboxattr("patching_rect", boxAttrs.patching_rect);
+    if (!obj) {
+        throw bridgeError("max/patcher-not-editable", "Could not create box.", {});
     }
-
-    if (params.object_attrs || params.box_attrs) {
-        setBoxAttrs({
-            "bridge_session_id": session.bridge_session_id,
-            "box_id": ensureBridgeId(obj),
-            "object_attrs": objectAttrs,
-            "box_attrs": boxAttrs
-        });
+    try {
+        applyBoxAttrs(obj, objectAttrs, boxAttrs);
+    } catch (err) {
+        try {
+            this.patcher.remove(obj);
+        } catch (_removeError) {
+            throw bridgeError(
+                "max/patcher-not-editable",
+                "Could not finish or remove the new box. Inspect the patcher before retrying.",
+                { "may_have_completed": true, "reason": err.message }
+            );
+        }
+        throw err;
     }
 
     markDirty();
@@ -452,21 +479,40 @@ function setPresentationRect(params) {
 
 function setPresentationMode(params) {
     var session = validateActiveSession(params);
-    var enabled = !!params.enabled;
-    var value = enabled ? 1 : 0;
+    var current = currentPresentationMode();
+    var enabled;
+    var observed;
 
-    try {
-        this.patcher.message("presentation", value);
-    } catch (_err) {
-        // Ignore message failures on patchers without an editor window.
+    if (params.enabled !== undefined && params.enabled !== null) {
+        enabled = !!params.enabled;
+    } else if (current !== null) {
+        enabled = !current;
+    } else {
+        throw bridgeError(
+            "max/unsupported-attr",
+            "Cannot read the current presentation mode. Pass enabled explicitly.",
+            {}
+        );
     }
     try {
-        this.patcher.setattr("openinpresentation", value);
+        this.patcher.message("presentation", enabled ? 1 : 0);
+    } catch (_err) {
+        // The check below reports a view that did not change.
+    }
+    observed = currentPresentationMode();
+    if (observed !== null && observed !== enabled) {
+        throw bridgeError(
+            "max/patcher-not-editable",
+            "Max did not confirm the requested presentation mode.",
+            { "requested": enabled, "observed": observed }
+        );
+    }
+    try {
+        this.patcher.setattr("openinpresentation", enabled ? 1 : 0);
     } catch (_setErr) {
         // Some Max versions do not expose this setter.
     }
 
-    presentationModeState = enabled;
     return {
         "bridge_session_id": session.bridge_session_id,
         "presentation_mode": enabled
@@ -488,6 +534,18 @@ function saveDevice(params) {
         "saved": true,
         "filepath": safeValue(this.patcher.filepath)
     };
+}
+
+// The listing preflight must not enumerate all attributes before it can
+// decide whether to request only named boxes.
+function countBoxes() {
+    var count = 0;
+    var obj = this.patcher.firstobject;
+    while (obj) {
+        count += 1;
+        obj = obj.nextobject;
+    }
+    return count;
 }
 
 function listBoxes() {
@@ -576,7 +634,7 @@ function collectPatchlinesFromObject(obj, lines, seen) {
 
 function selectedDeviceInfo() {
     var thisDevice = resolveDeviceFingerprint(liveApi("this_device"));
-    var selectedDevice = resolveDeviceFingerprint(liveApi("live_set view selected_device"));
+    var selectedDevice = resolveDeviceFingerprint(liveApi("live_set view selected_track view selected_device"));
     return {
         "this_device": thisDevice,
         "selected_device": selectedDevice,
@@ -589,7 +647,7 @@ function resolveDeviceFingerprint(api) {
     var trackInfo;
     var className;
     var apiType;
-    if (!api || !api.id) {
+    if (!api || !api.id || String(api.id) === "0") {
         return null;
     }
     path = normalizeLivePath(safeValue(api.path));
@@ -680,7 +738,7 @@ function bridgeSessionId(deviceFingerprint) {
 }
 
 function validateActiveSession(params) {
-    return findDeviceSession(params || {});
+    return findDeviceSession(params || {}, true);
 }
 
 function fingerprintsMatch(left, right) {

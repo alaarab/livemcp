@@ -548,7 +548,7 @@ For reproducible local verification from a fresh checkout:
 # Install lint/test tooling declared in pyproject.toml
 uv sync --group dev
 
-# Unit tests
+# Unit tests (Node.js also enables the Max runtime tests)
 uv run python -m unittest discover -s tests -v
 
 # Live bridge integration tests (requires Ableton + the LiveMCP remote script)

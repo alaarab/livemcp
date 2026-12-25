@@ -3,6 +3,7 @@
 import json
 import socket
 import threading
+import time
 
 from ..errors import LiveMCPError
 
@@ -10,6 +11,7 @@ HOST = "127.0.0.1"
 PORT = 9881
 RECV_SIZE = 8192
 TIMEOUT = 5.0
+INFO_TIMEOUT = 1.0  # Optional discovery must finish inside the 2s Live status probe.
 MESSAGE_TERMINATOR = b"\n"
 BRIDGE_PROTOCOL_VERSION = 1
 
@@ -31,8 +33,12 @@ class MaxBridgeClient:
 
     def _open_socket(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(self._timeout)
-        sock.connect((self._host, self._port))
+        sock.settimeout(min(self._timeout, INFO_TIMEOUT))
+        try:
+            sock.connect((self._host, self._port))
+        except OSError:
+            sock.close()
+            raise
         return sock
 
     @staticmethod
@@ -66,12 +72,31 @@ class MaxBridgeClient:
             }
         ).encode("utf-8") + MESSAGE_TERMINATOR
 
+        timeout = self._timeout
+        if command_type == "get_max_bridge_info":
+            timeout = min(timeout, INFO_TIMEOUT)
+        deadline = time.monotonic() + timeout
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise socket.timeout("Max bridge request timed out")
+            return seconds
+
         try:
             with self._open_socket() as sock:
+                sock.settimeout(remaining())
                 sock.sendall(payload)
                 buffer = b""
                 while MESSAGE_TERMINATOR not in buffer:
-                    chunk = sock.recv(RECV_SIZE)
+                    try:
+                        sock.settimeout(remaining())
+                        chunk = sock.recv(RECV_SIZE)
+                    except socket.timeout as exc:
+                        raise LiveMCPError(
+                            "max/bridge-timeout", "Timed out waiting for Max bridge response.",
+                            {"command": command_type},
+                        ) from exc
                     if not chunk:
                         raise LiveMCPError(
                             "max/bridge-unavailable",
