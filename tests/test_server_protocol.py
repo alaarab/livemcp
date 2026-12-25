@@ -1,6 +1,8 @@
 import json
 import sys
 import unittest
+import threading
+from unittest import mock
 from pathlib import Path
 from unittest import mock
 
@@ -137,6 +139,46 @@ class ServerProtocolTests(unittest.TestCase):
                 }
             ],
         )
+
+    @mock.patch("remote_script.LiveMCP.server.RESPONSE_TIMEOUT", 0)
+    def test_expired_write_cannot_run_on_a_later_tick(self):
+        surface = FakeControlSurface()
+        pending = []
+        surface.schedule_message = lambda delay, callback: pending.append(callback)
+        server = LiveMCPServer(surface)
+        edit = mock.Mock()
+        with self.assertRaises(LiveMCPError) as raised:
+            server._run_on_main_thread(edit, {})
+        self.assertEqual(raised.exception.code, "live/write-expired")
+        pending.pop()()
+        edit.assert_not_called()
+
+    @mock.patch("remote_script.LiveMCP.server.RESPONSE_TIMEOUT", 0.2)
+    def test_running_write_reports_uncertain_outcome(self):
+        surface = FakeControlSurface()
+        started = threading.Event()
+        release = threading.Event()
+        edits = []
+
+        def edit(_cs, _params):
+            started.set()
+            if release.wait(timeout=2):
+                edits.append(1)
+
+        def schedule(delay, callback):
+            self.worker = threading.Thread(target=callback)
+            self.worker.start()
+            self.assertTrue(started.wait(timeout=1))
+
+        surface.schedule_message = schedule
+        try:
+            with self.assertRaises(LiveMCPError) as raised:
+                LiveMCPServer(surface)._run_on_main_thread(edit, {})
+            self.assertTrue(raised.exception.details["may_have_completed"])
+        finally:
+            release.set()
+            self.worker.join(timeout=1)
+        self.assertEqual(edits, [1])
 
     def test_stop_closes_client_sockets_and_joins_threads(self):
         server = LiveMCPServer(FakeControlSurface())

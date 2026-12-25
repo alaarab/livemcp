@@ -4,7 +4,8 @@ import json
 import socket
 import threading
 import traceback
-from queue import Queue
+import time
+from concurrent.futures import Future, TimeoutError
 
 from .errors import LiveMCPError
 from .handlers import get_all_read_handlers, get_all_write_handlers
@@ -12,7 +13,7 @@ from .max_bridge import MaxBridgeClient
 
 PORT = 9877
 RECV_SIZE = 8192
-RESPONSE_TIMEOUT = 15.0
+RESPONSE_TIMEOUT = 14.0  # Leave time for the reply before the client's 15s deadline.
 MESSAGE_TERMINATOR = b"\n"
 
 
@@ -194,15 +195,26 @@ class LiveMCPServer:
 
     def _run_on_main_thread(self, handler, params):
         """Schedule a handler on Ableton's main thread and wait for the result."""
-        response_queue = Queue()
+        response = Future()
+        deadline = time.monotonic() + RESPONSE_TIMEOUT
+
+        def expired():
+            return LiveMCPError(
+                "live/write-expired", "Command timed out before it started. No changes were made.",
+                {"may_have_completed": False},
+            )
 
         def task():
+            if not response.set_running_or_notify_cancel():
+                return
+            if time.monotonic() >= deadline:
+                response.set_exception(expired())
+                return
             try:
-                result = handler(self._cs, params)
-                response_queue.put({"ok": True, "result": result})
+                response.set_result(handler(self._cs, params))
             except Exception as e:
                 self.log("Handler error: {0}\n{1}".format(e, traceback.format_exc()))
-                response_queue.put({"ok": False, "error": e})
+                response.set_exception(e)
 
         try:
             self._cs.schedule_message(0, task)
@@ -210,10 +222,18 @@ class LiveMCPServer:
             # Already on main thread
             task()
 
-        response = response_queue.get(timeout=RESPONSE_TIMEOUT)
-        if response["ok"]:
-            return response["result"]
-        raise response["error"]
+        try:
+            return response.result(timeout=max(0, deadline - time.monotonic()))
+        except TimeoutError:
+            if response.cancel():
+                raise expired() from None
+            if response.done():
+                # Includes a TimeoutError from the handler itself.
+                return response.result()
+            raise LiveMCPError(
+                "live/outcome-unknown", "Command still running. Check Live before retrying.",
+                {"may_have_completed": True},
+            ) from None
 
     def get_max_bridge_info(self):
         """Return local Max bridge capability metadata."""
