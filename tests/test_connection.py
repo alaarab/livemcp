@@ -68,7 +68,9 @@ class BlockingFakeSocket:
         finally:
             self._sending = False
 
-    def recv(self, _size):
+    def recv(self, _size, flags=0):
+        if flags == socket.MSG_PEEK:
+            return b"\x00"  # The connection is still open.
         deadline = time.time() + 1.0
         while not self._responses and time.time() < deadline:
             time.sleep(0.01)
@@ -105,7 +107,9 @@ class ScriptedFakeSocket:
         if response is not None:
             self._responses.append(json.dumps(response).encode("utf-8") + MESSAGE_TERMINATOR)
 
-    def recv(self, _size):
+    def recv(self, _size, flags=0):
+        if flags == socket.MSG_PEEK:
+            return b"\x00"  # The connection is still open.
         if not self._responses:
             return b""
         return self._responses.pop(0)
@@ -115,6 +119,20 @@ class ScriptedFakeSocket:
 
 
 class AbletonConnectionTests(unittest.TestCase):
+    def test_edit_reconnects_first_when_live_closed_the_idle_connection(self):
+        connection = AbletonConnection()
+        stale, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        connection._socket = stale
+        self.assertFalse(connection._peer_closed())
+        peer.close()
+        fresh = ScriptedFakeSocket(
+            lambda request, _count: {"id": request["id"], "status": "success", "result": {"ok": True}}
+        )
+        connection._open_socket = lambda: fresh
+        self.assertEqual(connection.send_command("set_tempo", {"tempo": 120}), {"ok": True})
+        self.assertEqual(sum(b"set_tempo" in payload for payload in fresh.sent_payloads), 1)
+
     def test_send_command_serializes_access_to_shared_socket(self):
         connection = AbletonConnection()
         fake_socket = BlockingFakeSocket()

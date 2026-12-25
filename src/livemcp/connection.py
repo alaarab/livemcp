@@ -178,6 +178,17 @@ class AbletonConnection:
         self._recv_buffer = b""
         self._server_info = None
 
+    def _peer_closed(self) -> bool:
+        """Return whether Live closed the idle connection, for example by restarting."""
+        if self._socket is None:
+            return False
+        try:
+            if not select.select([self._socket], [], [], 0)[0]:
+                return False
+            return self._socket.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
     def send_command(self, command_type: str, params: dict) -> dict:
         """Send a JSON command and return the parsed result.
 
@@ -192,6 +203,9 @@ class AbletonConnection:
             for attempt in range(MAX_RETRIES):
                 dispatched = False
                 try:
+                    # Nothing has been sent yet, so reconnecting is safe for edits.
+                    if self._peer_closed():
+                        self.disconnect()
                     if self._socket is None:
                         self.connect()
 
