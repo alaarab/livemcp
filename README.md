@@ -180,10 +180,13 @@ uv run livemcp --launch-ableton
 uv run livemcp --quit-ableton
 ```
 
-`--restart-ableton` clears `remote_script/__pycache__`, removes Ableton crash-recovery markers
-from `~/Library/Preferences/Ableton/Live */`, quits Live, relaunches the detected Ableton app,
-accepts common crash/restore dialogs when macOS Accessibility is available, and waits for the
-LiveMCP socket on port `9877`.
+Quit and restart leave save dialogs for you to answer and keep recovery files intact.
+Use `--discard-unsaved` only if you accept losing unsaved changes. This allows the helper
+to dismiss a discard prompt and force-close the selected Live instance if it stalls.
+`--no-force` remains available for an explicit normal quit.
+
+Restart clears the remote script bytecode cache, relaunches the detected app,
+and waits for LiveMCP on port `9877`.
 
 If the installed Ableton-side copy is missing or out of sync, restart also repairs it before relaunching Live.
 

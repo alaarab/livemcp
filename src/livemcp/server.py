@@ -108,7 +108,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show local docs index status",
     )
-    parser.add_argument(
+    quit_options = parser.add_mutually_exclusive_group()
+    quit_options.add_argument(
+        "--discard-unsaved",
+        action="store_true",
+        help="Allow quit or restart to discard unsaved changes and force-close the selected Live app",
+    )
+    quit_options.add_argument(
         "--no-force",
         action="store_true",
         help="Do not force-kill Ableton if a quit request stalls; only valid with --quit-ableton",
@@ -150,6 +156,8 @@ def main(argv: list[str] | None = None):
     parser = _build_parser()
     args = parser.parse_args(argv)
 
+    if args.discard_unsaved and not (args.quit_ableton or args.restart_ableton):
+        parser.error("--discard-unsaved requires --quit-ableton or --restart-ableton")
     if args.no_force and not args.quit_ableton:
         parser.error("--no-force can only be used with --quit-ableton")
     if args.symlink_install and not args.install:
@@ -219,7 +227,7 @@ def main(argv: list[str] | None = None):
     elif args.restart_ableton:
         from .ableton import restart_ableton
 
-        app_name = restart_ableton()
+        app_name = restart_ableton(force=args.discard_unsaved)
         print(f"Restarted {app_name} and confirmed LiveMCP is reachable on port 9877.")
     elif args.launch_ableton:
         from .ableton import launch_ableton
@@ -229,7 +237,7 @@ def main(argv: list[str] | None = None):
     elif args.quit_ableton:
         from .ableton import quit_ableton
 
-        quit_ableton(force=not args.no_force)
+        quit_ableton(force=args.discard_unsaved)
         print("Quit Ableton Live.")
     elif args.sync_docs:
         import json

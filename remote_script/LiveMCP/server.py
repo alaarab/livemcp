@@ -47,7 +47,13 @@ class LiveMCPServer:
             self._server_thread.start()
             self.log("Server started on port {0}".format(PORT))
         except Exception as e:
+            self._running = False
+            if self._server_socket is not None:
+                self._server_socket.close()
+                self._server_socket = None
+            self._server_thread = None
             self.log("Failed to start server: {0}".format(e))
+            raise
 
     def stop(self):
         """Shut down the server and all client threads."""

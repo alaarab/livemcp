@@ -2,6 +2,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -53,6 +54,15 @@ class FakeThread:
 
 
 class ServerProtocolTests(unittest.TestCase):
+    @mock.patch("remote_script.LiveMCP.server.socket.socket")
+    def test_bind_failure_closes_socket_and_propagates(self, socket):
+        server = LiveMCPServer(FakeControlSurface())
+        socket.return_value.bind.side_effect = OSError("address in use")
+        with self.assertRaisesRegex(OSError, "address in use"):
+            server.start()
+        socket.return_value.close.assert_called_once()
+        self.assertFalse(server._running)
+
     def test_handle_client_processes_multiple_newline_delimited_commands(self):
         server = LiveMCPServer(FakeControlSurface())
         server._running = True
