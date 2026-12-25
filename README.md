@@ -460,6 +460,10 @@ These are meant for controller-style reads where a client wants stable Ableton s
 V1 Max bridge note: the currently selected Max device must be bridge-enabled and
 host the local bridge runtime itself. The packaged `LiveMCP Bridge Probe.amxd`
 in the User Library `Max Audio Effect/_Debug` folder does this today.
+Running `--install-max-bridge` again updates the sidecar files and keeps your saved device.
+Add `--replace-probe` to generate a fresh device and save the previous one alongside it
+as a uniquely named `.bak` file.
+
 Non-bridge-enabled third-party M4L devices remain explicit unsupported cases
 rather than falling back to GUI scripting.
 

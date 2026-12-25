@@ -8,8 +8,10 @@ import platform
 import shutil
 import struct
 import time
+import uuid
 from pathlib import Path
 
+from ._staging import staged_install
 
 BRIDGE_PROBE_DEVICE_NAME = "LiveMCP Bridge Probe"
 BRIDGE_DEVICE_FILENAME = f"{BRIDGE_PROBE_DEVICE_NAME}.amxd"
@@ -370,24 +372,38 @@ def _build_amxd(patcher_dict: dict) -> bytes:
     return header + payload
 
 
-def write_probe_device(root: Path | None = None) -> dict:
-    """Write the bridge probe device and sidecar assets into the User Library."""
+def write_probe_device(root: Path | None = None, *, replace_device: bool = False) -> dict:
+    """Refresh sidecars without overwriting a saved probe by default."""
     output_dir = get_probe_device_dir(root=root)
     output_dir.mkdir(parents=True, exist_ok=True)
-
     device_path = output_dir / BRIDGE_DEVICE_FILENAME
-    device_path.write_bytes(_build_amxd(_build_probe_patcher_dict()))
-
     asset_dir = get_max_bridge_asset_dir()
-    copied_assets = []
-    for filename in (BRIDGE_RUNTIME_FILENAME, BRIDGE_SERVER_FILENAME, BRIDGE_SCHEMA_FILENAME):
-        source = asset_dir / filename
-        dest = output_dir / filename
-        shutil.copyfile(source, dest)
-        copied_assets.append(str(dest))
+    assets = [BRIDGE_RUNTIME_FILENAME, BRIDGE_SERVER_FILENAME, BRIDGE_SCHEMA_FILENAME]
+    existing = device_path.exists() or device_path.is_symlink()
+    names = list(assets)
+    backup = None
+    if not existing or replace_device:
+        names.append(BRIDGE_DEVICE_FILENAME)
+        if existing:
+            backup = f"{BRIDGE_DEVICE_FILENAME}.{uuid.uuid4().hex}.bak"
+            names.insert(0, backup)
+    for name in names:
+        if (output_dir / name).is_dir():
+            raise IsADirectoryError(output_dir / name)
+    with staged_install(output_dir, names) as stage:
+        for filename in assets:
+            shutil.copyfile(asset_dir / filename, stage / filename)
+        if BRIDGE_DEVICE_FILENAME in names:
+            (stage / BRIDGE_DEVICE_FILENAME).write_bytes(_build_amxd(_build_probe_patcher_dict()))
+            if backup:
+                shutil.copy2(device_path, stage / backup)
 
-    return {
+    result = {
         "device_path": str(device_path),
-        "asset_paths": copied_assets,
+        "device_preserved": BRIDGE_DEVICE_FILENAME not in names,
+        "asset_paths": [str(output_dir / name) for name in assets],
         "port": DEFAULT_BRIDGE_PORT,
     }
+    if backup:
+        result["backup_path"] = str(output_dir / backup)
+    return result

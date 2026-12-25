@@ -108,6 +108,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show local docs index status",
     )
+    parser.add_argument(
+        "--replace-probe",
+        action="store_true",
+        help="Back up and replace the existing probe during --install-max-bridge",
+    )
     quit_options = parser.add_mutually_exclusive_group()
     quit_options.add_argument(
         "--discard-unsaved",
@@ -158,6 +163,8 @@ def main(argv: list[str] | None = None):
 
     if args.discard_unsaved and not (args.quit_ableton or args.restart_ableton):
         parser.error("--discard-unsaved requires --quit-ableton or --restart-ableton")
+    if args.replace_probe and not args.install_max_bridge:
+        parser.error("--replace-probe requires --install-max-bridge")
     if args.no_force and not args.quit_ableton:
         parser.error("--no-force can only be used with --quit-ableton")
     if args.symlink_install and not args.install:
@@ -191,7 +198,8 @@ def main(argv: list[str] | None = None):
         import json
         from .installer import install_max_bridge
 
-        print(json.dumps(install_max_bridge(), indent=2))
+        result = install_max_bridge(replace_device=True) if args.replace_probe else install_max_bridge()
+        print(json.dumps(result, indent=2))
     elif args.max_bridge_status:
         import json
         from .installer import get_max_bridge_status

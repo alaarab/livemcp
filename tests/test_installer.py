@@ -141,6 +141,35 @@ class InstallerTests(unittest.TestCase):
             self.assertTrue((target / "LiveMCP" / "__init__.py").exists())
             self.assertFalse((target / "LiveMCP" / "__pycache__").exists())
 
+    def test_update_keeps_working_install_on_copy_verification_or_swap_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)
+            source = target / "source"
+            dest = target / "LiveMCP"
+            for path, data in ((source, "new"), (dest, "working")):
+                path.mkdir()
+                (path / "__init__.py").write_text(data)
+            rename = Path.rename
+
+            def fail_publish(path, new_path):
+                if new_path == dest and path.parent.name.startswith(".livemcp-new-"):
+                    raise OSError("swap failed")
+                return rename(path, new_path)
+
+            with (mock.patch.object(installer, "_find_ableton", return_value=(target, "macos")),
+                  mock.patch.object(installer, "_get_remote_script_source", return_value=source)):
+                for fault, error in (
+                    (mock.patch.object(installer, "_copy_remote_script", side_effect=OSError), OSError),
+                    (mock.patch.object(installer, "_copy_remote_script"), RuntimeError),
+                    (mock.patch.object(Path, "rename", fail_publish), OSError),
+                ):
+                    with fault, self.assertRaises(error):
+                        installer.install(use_symlink=False)
+                    self.assertEqual((dest / "__init__.py").read_text(), "working")
+                    self.assertEqual(set(target.iterdir()), {source, dest})
+                installer.install(use_symlink=False)
+                self.assertEqual((dest / "__init__.py").read_text(), "new")
+
     def test_install_max_bridge_writes_probe_device_and_assets(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -153,6 +182,38 @@ class InstallerTests(unittest.TestCase):
             for asset_path in result["asset_paths"]:
                 self.assertTrue(Path(asset_path).exists())
                 self.assertIn("/Max Audio Effect/_Debug/", asset_path)
+
+    def test_probe_reinstall_keeps_edits_and_explicit_replacement_backs_them_up(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = Path(installer.install_max_bridge(root)["device_path"])
+            device.write_bytes(b"saved changes")
+            installer.install_max_bridge(root)
+            self.assertEqual(device.read_bytes(), b"saved changes")
+            result = installer.install_max_bridge(root, replace_device=True)
+            self.assertEqual(Path(result["backup_path"]).read_bytes(), b"saved changes")
+            self.assertTrue(device.read_bytes().startswith(b"ampf"))
+
+    def test_failed_probe_update_restores_all_installed_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = installer.install_max_bridge(root)
+            paths = [Path(name) for name in [result["device_path"], *result["asset_paths"]]]
+            for path in paths:
+                path.write_bytes(b"old")
+            rename = Path.rename
+
+            def fail_second_asset(path, dest):
+                if dest == paths[2] and path.parent.name.startswith(".livemcp-new-"):
+                    raise OSError("disk full")
+                return rename(path, dest)
+
+            with mock.patch.object(Path, "rename", fail_second_asset):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    installer.install_max_bridge(root, replace_device=True)
+            self.assertEqual(set(paths[0].parent.iterdir()), set(paths))
+            for path in paths:
+                self.assertEqual(path.read_bytes(), b"old")
 
     def test_get_max_bridge_status_reports_probe_install(self):
         with tempfile.TemporaryDirectory() as temp_dir:
