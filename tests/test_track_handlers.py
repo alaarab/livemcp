@@ -8,6 +8,7 @@ on every set with a group track. Arm is now read only when ``can_be_armed``.
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -48,6 +49,39 @@ class _Song:
 class _Surface:
     def song(self):
         return _Song()
+
+
+class RoutingTests(unittest.TestCase):
+    def test_failed_channel_selection_restores_type_and_channel(self):
+        old = SimpleNamespace(display_name="Old")
+        new = SimpleNamespace(display_name="New")
+        left = SimpleNamespace(display_name="Left")
+        right = SimpleNamespace(display_name="Right")
+
+        class RoutingTrack:
+            def __setattr__(self, attr, value):
+                if attr.endswith("_type"):
+                    super().__setattr__(attr.removesuffix("_type") + "_channel", None)
+                if value is right:
+                    raise RuntimeError("Unavailable")
+                super().__setattr__(attr, value)
+
+        for direction, handler in (("input", track_handlers.set_track_input_routing),
+                                   ("output", track_handlers.set_track_output_routing)):
+            for target, error in (("Missing", ValueError), ("Right", RuntimeError)):
+                with self.subTest(direction=direction, target=target):
+                    track = RoutingTrack()
+                    prefix = direction + "_routing_"
+                    setattr(track, prefix + "type", old)
+                    setattr(track, prefix + "channel", left)
+                    setattr(track, "available_" + prefix + "types", [old, new])
+                    setattr(track, "available_" + prefix + "channels", [right])
+                    surface = SimpleNamespace(song=lambda: SimpleNamespace(tracks=[track]))
+                    with self.assertRaises(error):
+                        handler(surface, {"track_index": 0, "routing_type_name": "New",
+                                          "routing_channel_name": target})
+                    self.assertIs(getattr(track, prefix + "type"), old)
+                    self.assertIs(getattr(track, prefix + "channel"), left)
 
 
 class GroupTrackTests(unittest.TestCase):
