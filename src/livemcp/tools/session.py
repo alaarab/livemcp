@@ -91,7 +91,7 @@ class ApplicationDialogInfo(TypedDict, total=False):
 
 
 class MainViewsInfo(TypedDict):
-    view_names: list[str]
+    available_main_views: list[str]
 
 
 class ViewVisibilityInfo(TypedDict):
