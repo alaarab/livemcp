@@ -43,14 +43,26 @@ def test_dialog_control_reaches_real_write_handler_without_pressing_button(live_
     assert isinstance(dialog["current_dialog_button_count"], int)
     assert isinstance(dialog["current_dialog_message"], str)
 
-    # Equal to button_count is always invalid. This proves the write handler ran
-    # across the real bridge without accepting (or dismissing) a live dialog.
-    invalid_index = max(0, dialog["current_dialog_button_count"])
+    # A dialog can open or gain buttons between the read and the write.
+    invalid_index = -1
     with pytest.raises(RuntimeError, match="No dialog|out of range"):
         live_connection.send_command(
             "press_current_dialog_button",
             {"index": invalid_index},
         )
+
+
+def test_dialog_probe_stays_invalid_when_a_dialog_opens_after_the_read():
+    class ChangingDialog:
+        def send_command(self, command, params):
+            if command == "get_application_dialog":
+                return {"open_dialog_count": 0, "current_dialog_button_count": 0,
+                        "current_dialog_message": ""}
+            assert command == "press_current_dialog_button"
+            assert params["index"] == -1
+            raise RuntimeError("Dialog button index -1 out of range (0-1)")
+
+    test_dialog_control_reaches_real_write_handler_without_pressing_button(ChangingDialog())
 
 
 def test_view_control_switches_and_restores_main_view(live_connection):

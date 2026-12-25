@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import time
@@ -28,16 +30,8 @@ RECOVERY_FILES = [
     "CrashDetection.cfg",
     "Undo.lock",
 ]
-QUIT_DIALOG_BUTTONS = ["Don't Save", "Don’t Save", "Discard", "Delete", "No"]
-STARTUP_DIALOG_BUTTONS = [
-    "Reopen",
-    "Restore",
-    "Recover",
-    "Continue",
-    "Open",
-    "Yes",
-    "OK",
-]
+QUIT_DIALOG_BUTTONS = ["Don't Save", "Don’t Save", "Discard"]
+STARTUP_DIALOG_BUTTONS = ["Reopen", "Restore", "Recover"]
 FORCE_QUIT_TIMEOUT = 5.0
 
 
@@ -157,8 +151,9 @@ def find_ableton_preferences_dir(
         version_matches = [
             path for path in candidates if _version_prefix_matches(_version_key(path), requested_version)
         ]
-        if version_matches:
-            candidates = version_matches
+        if not version_matches:
+            return None
+        candidates = version_matches
 
     return max(candidates, key=_version_key)
 
@@ -184,12 +179,12 @@ def clear_recovery_state(app_name: str | None = None) -> None:
 
 
 def _run_osascript(script: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["osascript", "-e", script],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    command = ["osascript", "-e", script]
+    try:
+        return subprocess.run(command, check=False, capture_output=True, text=True, timeout=3)
+    except subprocess.TimeoutExpired:
+        # Callers poll, so a busy Live must not abort the whole quit or restart.
+        return subprocess.CompletedProcess(command, 1, "", "osascript timed out")
 
 
 def _launch_osascript(script: str) -> subprocess.Popen[bytes]:
@@ -205,16 +200,17 @@ def _quote_applescript_list(values: list[str]) -> str:
     return "{" + ", ".join(f'"{value}"' for value in escaped) + "}"
 
 
-def _click_dialog_button(button_names: list[str]) -> tuple[bool, str]:
+def _click_dialog_button(button_names: list[str], pid: int | None = None) -> tuple[bool, str]:
+    process = f"first process whose unix id is {pid}" if pid else f'process "{PROCESS_NAME}"'
     button_list = _quote_applescript_list(button_names)
     script = f"""
-on click_first_matching_button(process_name, target_buttons)
+on click_first_matching_button(target_buttons)
     tell application "System Events"
-        if not (exists process process_name) then
+        if not (exists ({process})) then
             return "process_missing"
         end if
 
-        tell process process_name
+        tell ({process})
             set ui_containers to {{}}
 
             repeat with current_window in windows
@@ -242,7 +238,7 @@ on click_first_matching_button(process_name, target_buttons)
     return "none"
 end click_first_matching_button
 
-click_first_matching_button("{PROCESS_NAME}", {button_list})
+click_first_matching_button({button_list})
 """
     result = _run_osascript(script)
     output = (result.stdout or result.stderr or "").strip()
@@ -257,13 +253,15 @@ def _raise_for_accessibility_error(message: str) -> None:
         )
 
 
-def wait_for_dialog(button_names: list[str], timeout: float, poll_interval: float = 1.0) -> str | None:
+def wait_for_dialog(
+    button_names: list[str], timeout: float, poll_interval: float = 1.0, *, pid: int | None = None
+) -> str | None:
     """Poll for dialog buttons and click the first matching button."""
     deadline = time.time() + timeout
     last_error = ""
 
     while time.time() < deadline:
-        clicked, result = _click_dialog_button(button_names)
+        clicked, result = _click_dialog_button(button_names, pid)
         if clicked:
             return result
 
@@ -275,40 +273,43 @@ def wait_for_dialog(button_names: list[str], timeout: float, poll_interval: floa
     return None
 
 
-def _dismiss_quit_dialog_via_livemcp(
-    timeout: float = 8,
-    poll_interval: float = 1.0,
-) -> bool:
-    """Dismiss Ableton's in-app quit prompt over the LiveMCP socket when available."""
-    deadline = time.time() + timeout
-
-    while time.time() < deadline:
-        try:
-            _send_quick_command("press_current_dialog_button", {"index": 0}, timeout=2.0)
-            return True
-        except RuntimeError as exc:
-            if "No dialog is currently open" not in str(exc):
-                pass
-        except Exception:
-            pass
-
-        time.sleep(poll_interval)
-
+def _dismiss_quit_dialog_via_livemcp(pid: int) -> bool:
+    """Use the bridge only to detect a prompt. Button indices can change before dispatch."""
+    try:
+        dialog = _send_quick_command("get_application_dialog", {}, timeout=0.5)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if dialog.get("open_dialog_count"):
+        return _click_dialog_button(QUIT_DIALOG_BUTTONS, pid)[0]
     return False
 
 
-def is_process_running() -> bool:
-    """Return whether Ableton's Live process is currently running."""
+def _live_pid(app_name: str) -> int | None:
+    """Only target a single process running the selected app's executable."""
+    executable = f"/Applications/{app_name}.app/Contents/MacOS/{PROCESS_NAME}"
     result = subprocess.run(
-        ["pgrep", "-x", PROCESS_NAME],
-        check=False,
-        capture_output=True,
-        text=True,
+        ["ps", "-axwwo", "pid=,comm="], check=True, capture_output=True, text=True, timeout=3
     )
-    return result.returncode == 0
+    matches = []
+    for line in result.stdout.splitlines():
+        fields = line.split(maxsplit=1)
+        if len(fields) == 2 and fields[1] == executable:
+            matches.append(int(fields[0]))
+    if len(matches) > 1:
+        raise RuntimeError(f"Multiple instances of {app_name} are running. Quit Live manually.")
+    return matches[0] if matches else None
 
 
-def _send_quick_command(command_type: str, params: dict, timeout: float = 2.0) -> dict:
+def is_process_running(app_name: str | None = None, pid: int | None = None) -> bool:
+    """Return whether the selected Ableton instance is still running."""
+    current = _live_pid(app_name or find_ableton_app())
+    return current is not None and (pid is None or current == pid)
+
+
+def _send_quick_command(
+    command_type: str, params: dict, timeout: float = 2.0,
+    *, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
+) -> dict:
     """Send a one-off LiveMCP command with a short timeout.
 
     This avoids blocking the shared long-timeout connection while Live is quitting.
@@ -316,37 +317,41 @@ def _send_quick_command(command_type: str, params: dict, timeout: float = 2.0) -
     request_id = 1
     payload = json.dumps({"id": request_id, "type": command_type, "params": params}).encode("utf-8")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        deadline = time.monotonic() + timeout
         sock.settimeout(timeout)
-        sock.connect((DEFAULT_HOST, DEFAULT_PORT))
+        sock.connect((host, port))
         sock.sendall(payload + MESSAGE_TERMINATOR)
 
         buffer = b""
-        while True:
+        while MESSAGE_TERMINATOR not in buffer:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out waiting for LiveMCP")
+            sock.settimeout(remaining)
             chunk = sock.recv(RECV_SIZE)
             if not chunk:
                 raise ConnectionError("Remote script closed the connection")
             buffer += chunk
-            if MESSAGE_TERMINATOR not in buffer:
-                continue
 
-            message, _, _ = buffer.partition(MESSAGE_TERMINATOR)
-            if not message:
-                raise ConnectionError("Remote script returned an empty response")
-            response = json.loads(message.decode("utf-8"))
-            if response.get("id") is not None and response.get("id") != request_id:
-                raise ConnectionError(
-                    "Mismatched response id: expected {0}, got {1}".format(
-                        request_id,
-                        response.get("id"),
-                    )
-                )
-            break
+    message, _, _ = buffer.partition(MESSAGE_TERMINATOR)
+    if not message:
+        raise ConnectionError("Remote script returned an empty response")
+    response = json.loads(message.decode("utf-8"))
+    if not isinstance(response, dict) or response.get("status") not in ("success", "error"):
+        raise ConnectionError("Invalid LiveMCP response")
+    if response.get("id") is not None and response.get("id") != request_id:
+        raise ConnectionError(
+            "Mismatched response id: expected {0}, got {1}".format(request_id, response.get("id"))
+        )
 
     if response.get("status") == "error":
         error_msg = response.get("error") or response.get("message", "Unknown error")
         raise RuntimeError(error_msg)
 
-    return response.get("result", {})
+    result = response.get("result")
+    if not isinstance(result, dict):
+        raise ConnectionError("Invalid LiveMCP result")
+    return result
 
 
 def wait_for_process_exit(timeout: float) -> bool:
@@ -358,8 +363,8 @@ def wait_for_process_exit(timeout: float) -> bool:
     return not is_process_running()
 
 
-def force_kill() -> None:
-    subprocess.run(["pkill", "-9", "-x", PROCESS_NAME], check=False, capture_output=True, text=True)
+def force_kill(pid: int) -> None:
+    os.kill(pid, signal.SIGKILL)
 
 
 def launch_ableton(app_name: str | None = None) -> str:
@@ -369,9 +374,12 @@ def launch_ableton(app_name: str | None = None) -> str:
     return app_name
 
 
-def quit_ableton(force: bool = True, app_name: str | None = None) -> None:
-    """Quit Ableton and dismiss save prompts."""
+def quit_ableton(force: bool = False, app_name: str | None = None) -> None:
+    """Request a normal quit. Only explicit force permits discarding unsaved work."""
     app_name = app_name or find_ableton_app()
+    pid = _live_pid(app_name)
+    if pid is None:
+        return
     _launch_osascript(f'tell application "{app_name}" to quit')
     time.sleep(0.5)
 
@@ -379,15 +387,18 @@ def quit_ableton(force: bool = True, app_name: str | None = None) -> None:
     deadline = time.time() + exit_timeout
     last_ui_error = ""
     while time.time() < deadline:
-        if not is_process_running():
+        if not is_process_running(app_name, pid):
             return
+        if not force:
+            time.sleep(0.25)
+            continue
 
-        if _dismiss_quit_dialog_via_livemcp(timeout=2.5, poll_interval=0.2):
+        if _dismiss_quit_dialog_via_livemcp(pid):
             time.sleep(0.25)
             continue
 
         try:
-            if wait_for_dialog(QUIT_DIALOG_BUTTONS, timeout=0.5, poll_interval=0.1):
+            if wait_for_dialog(QUIT_DIALOG_BUTTONS, timeout=0.5, poll_interval=0.1, pid=pid):
                 time.sleep(0.25)
                 continue
         except RuntimeError as exc:
@@ -395,13 +406,14 @@ def quit_ableton(force: bool = True, app_name: str | None = None) -> None:
 
         time.sleep(0.1)
 
-    if not is_process_running():
+    if not is_process_running(app_name, pid):
         return
 
     if force:
-        force_kill()
+        force_kill(pid)
         time.sleep(2)
-        return
+        if not is_process_running(app_name, pid):
+            return
 
     if last_ui_error:
         raise RuntimeError(last_ui_error)
@@ -418,39 +430,56 @@ def wait_for_livemcp_socket(
     timeout: float = 120,
     poll_interval: float = 2,
     dialog_button_names: list[str] | None = None,
+    app_name: str | None = None,
 ) -> bool:
-    """Wait for the remote script socket to accept TCP connections."""
+    """Wait for a LiveMCP capability reply, even if another listener has the port."""
     deadline = time.time() + timeout
     last_dialog_error = ""
 
     while time.time() < deadline:
         if dialog_button_names:
-            _, dialog_result = _click_dialog_button(dialog_button_names)
-            last_dialog_error = dialog_result
+            pid = _live_pid(app_name) if app_name else None
+            if pid is not None or app_name is None:
+                _, last_dialog_error = _click_dialog_button(dialog_button_names, pid)
 
-        with socket.socket() as sock:
-            sock.settimeout(2)
+        try:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
             try:
-                sock.connect((host, port))
-                return True
-            except OSError:
-                time.sleep(poll_interval)
+                info = _send_quick_command(
+                    "get_livemcp_info", {}, timeout=min(6.0, remaining), host=host, port=port
+                )
+                version = info.get("protocol_version")
+                if info.get("transport") == "tcp-json-lines" and type(version) is int and version > 0:
+                    return True
+            except RuntimeError as exc:
+                # Version 1 predates capability negotiation.
+                remaining = deadline - time.time()
+                if "Unknown command: get_livemcp_info" in str(exc) and remaining > 0:
+                    session = _send_quick_command(
+                        "get_session_info", {}, timeout=min(2.0, remaining), host=host, port=port
+                    )
+                    if {"tempo", "track_count", "is_playing"} <= session.keys():
+                        return True
+        except (OSError, RuntimeError, ValueError):
+            pass
+        time.sleep(min(poll_interval, max(0, deadline - time.time())))
 
     _raise_for_accessibility_error(last_dialog_error)
     return False
 
 
-def restart_ableton() -> str:
+def restart_ableton(*, force: bool = False) -> str:
     """Restart Ableton with fresh remote-script bytecode and wait for LiveMCP."""
     app_name = find_ableton_app()
-    if is_process_running():
-        quit_ableton(force=True, app_name=app_name)
+    if is_process_running(app_name):
+        quit_ableton(force=force, app_name=app_name)
 
     _sync_install_if_needed()
     clear_remote_script_pycache()
-    clear_recovery_state(app_name=app_name)
     launch_ableton(app_name=app_name)
-    if not wait_for_livemcp_socket(dialog_button_names=STARTUP_DIALOG_BUTTONS):
+    if not wait_for_livemcp_socket(dialog_button_names=STARTUP_DIALOG_BUTTONS, app_name=app_name):
         raise RuntimeError(
             f"LiveMCP socket {DEFAULT_HOST}:{DEFAULT_PORT} did not become ready after restart"
         )

@@ -1,5 +1,7 @@
 """Browser navigation and 3-strategy item loading for LiveMCP."""
 
+import re
+
 # All known browser root categories
 BROWSER_ROOTS = {
     "instruments": "instruments",
@@ -56,15 +58,17 @@ def resolve_browser_item(browser, item_uri, log):
     URI match walks every Core Library category before it reaches the User
     Library, which is slow on a full library and delays device reloads.
     """
-    # Strategy 1: Path navigation
+    explicit_uri = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", item_uri) is not None
     item = navigate_to_item(browser, item_uri, log)
+    if explicit_uri and item and getattr(item, "uri", None) not in _uri_variants(item_uri):
+        item = None
 
     # Strategy 2: URI match
     if not item:
         item = find_item_by_uri(browser, item_uri, log)
 
-    # Strategy 3: Name search in user library
-    if not item:
+    # Bare names and paths may fall back to names. Explicit URIs must match.
+    if not item and not explicit_uri:
         log("LiveMCP: URI and path lookup failed, trying name search")
         target = extract_name_from_uri(item_uri)
         if target and hasattr(browser, "user_library"):
@@ -93,6 +97,8 @@ def find_item_by_uri(browser, uri, log, max_depth=15):
         "instruments", "sounds", "drums", "audio_effects", "midi_effects",
         "user_library", "user_folders", "max_for_live",
     ]
+    if uri.startswith("query:UserLibrary#"):
+        categories = ["user_library"]
     for variant in _uri_variants(uri):
         for cat_name in categories:
             if not hasattr(browser, cat_name):
@@ -293,6 +299,8 @@ def _parse_uri_to_path(uri):
     if "#" in uri:
         after_hash = uri.split("#", 1)[1]
         parts = after_hash.replace("%20", " ").split(":")
+        if uri.startswith("query:UserLibrary#"):
+            return ["user_library"] + parts
         # Map first segment to a browser root attribute name
         root_map = {
             "UserLibrary": "user_library",

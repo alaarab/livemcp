@@ -87,6 +87,13 @@ class ServerCliTests(unittest.TestCase):
             server.main(["--quit-ableton", "--no-force"])
         quit_ableton.assert_called_once_with(force=False)
 
+    @mock.patch("livemcp.ableton.quit_ableton")
+    def test_discard_requires_explicit_opt_in(self, quit_ableton):
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            server.main(["--quit-ableton"])
+            server.main(["--quit-ableton", "--discard-unsaved"])
+        self.assertEqual(quit_ableton.call_args_list, [mock.call(force=False), mock.call(force=True)])
+
     def test_main_rejects_no_force_without_quit(self):
         with self.assertRaises(SystemExit) as context:
             with mock.patch("sys.stderr", new=io.StringIO()):

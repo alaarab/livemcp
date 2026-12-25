@@ -3,7 +3,6 @@
 from ..browser import get_browser_tree as _get_browser_tree
 from ..browser import get_items_at_path as _get_items_at_path
 from ..browser import load_browser_item as _load_browser_item
-from ..browser import find_item_by_uri, navigate_to_item, search_by_name, extract_name_from_uri
 from ..browser import resolve_browser_item
 
 
@@ -519,24 +518,7 @@ def delete_device(control_surface, params):
 def _load_device_on_track(control_surface, track, uri):
     """Helper: select track, find browser item by URI, and load it."""
     browser = control_surface.application().browser
-    log = control_surface.log_message
-    song = control_surface.song()
-
-    item = find_item_by_uri(browser, uri, log)
-    if not item:
-        log("LiveMCP: URI search failed, trying path navigation for: {0}".format(uri))
-        item = navigate_to_item(browser, uri, log)
-    if not item:
-        log("LiveMCP: Path nav failed, trying name search")
-        target = extract_name_from_uri(uri)
-        if target and hasattr(browser, "user_library"):
-            item = search_by_name(browser.user_library, target, log)
-    if not item:
-        raise ValueError("Browser item not found: {0}".format(uri))
-
-    song.view.selected_track = track
-    browser.load_item(item)
-    return {"loaded": True, "item_name": item.name, "track_name": track.name, "uri": uri}
+    return _load_browser_item(control_surface, browser, track, uri)
 
 
 def load_device_on_master(control_surface, params):

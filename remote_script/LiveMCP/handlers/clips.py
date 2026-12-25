@@ -1,6 +1,9 @@
 """Clip handlers: MIDI notes, clip management, scenes."""
 
 
+import math
+
+
 def _get_track_and_clip(song, params):
     """Validate and return (track, clip_slot, clip) from params."""
     track_index = params.get("track_index")
@@ -27,6 +30,28 @@ def _get_track_and_clip(song, params):
     return track, slot, clip
 
 
+# Older Live versions only support beat ranges. Include pre-roll and notes
+# retained outside the current loop and start/end markers.
+_FULL_NOTE_RANGE = dict(from_pitch=0, pitch_span=128, from_time=-999999, time_span=1999998)
+
+
+def _all_notes(clip):
+    if hasattr(clip, "get_all_notes_extended"):
+        return clip.get_all_notes_extended()
+    return clip.get_notes_extended(**_FULL_NOTE_RANGE)
+
+
+def _remove_all_notes(clip, notes=None):
+    if hasattr(clip, "remove_notes_by_id"):
+        if notes is None:
+            notes = _all_notes(clip)
+        ids = tuple(note.note_id for note in notes)
+        if ids:
+            clip.remove_notes_by_id(ids)
+    else:
+        clip.remove_notes_extended(**_FULL_NOTE_RANGE)
+
+
 def get_notes_from_clip(control_surface, params):
     """Get all MIDI notes from a clip.
 
@@ -40,7 +65,7 @@ def get_notes_from_clip(control_surface, params):
         raise ValueError("No clip in track {0}, slot {1}".format(
             params["track_index"], params["clip_index"]))
 
-    raw_notes = clip.get_notes_extended(0, 128, 0.0, clip.length)
+    raw_notes = _all_notes(clip)
     notes = []
     for note in raw_notes:
         notes.append({
@@ -274,7 +299,7 @@ def clear_clip_notes(control_surface, params):
         raise ValueError("No clip in track {0}, slot {1}".format(
             params["track_index"], params["clip_index"]))
 
-    clip.remove_notes_extended(0, 128, 0.0, clip.length)
+    _remove_all_notes(clip)
     return {
         "track_index": int(params["track_index"]),
         "clip_index": int(params["clip_index"]),
@@ -755,7 +780,7 @@ def get_notes_extended(control_surface, params):
         raise ValueError("No clip in track {0}, slot {1}".format(
             params["track_index"], params["clip_index"]))
 
-    notes = clip.get_notes_extended(from_pitch=0, pitch_span=128, from_time=0.0, time_span=clip.length)
+    notes = _all_notes(clip)
     result = []
     for note in notes:
         result.append({
@@ -819,26 +844,41 @@ def modify_notes(control_surface, params):
             params["track_index"], params["clip_index"]))
 
     modifications = params.get("modifications", [])
-    notes = clip.get_notes_extended(from_pitch=0, pitch_span=128, from_time=0.0, time_span=clip.length)
+    notes = _all_notes(clip)
     modified_count = 0
+
+    # A match may straddle a bucket boundary. Keep Live's original order
+    # as the tie breaker when two notes fall within the same tolerance.
+    by_position = {}
+    for index, note in enumerate(notes):
+        key = (note.pitch, math.floor(note.start_time * 1000))
+        by_position.setdefault(key, []).append((index, note))
 
     for mod in modifications:
         target_pitch = int(mod["pitch"])
         target_time = float(mod["start_time"])
-        for note in notes:
-            if note.pitch == target_pitch and abs(note.start_time - target_time) < 0.001:
-                if "probability" in mod:
-                    note.probability = float(mod["probability"])
-                if "velocity_deviation" in mod:
-                    note.velocity_deviation = float(mod["velocity_deviation"])
-                if "release_velocity" in mod:
-                    note.release_velocity = float(mod["release_velocity"])
-                if "velocity" in mod:
-                    note.velocity = float(mod["velocity"])
-                if "mute" in mod:
-                    note.mute = bool(mod["mute"])
-                modified_count += 1
-                break
+        bucket = math.floor(target_time * 1000)
+        candidates = (
+            (index, note)
+            for nearby in (bucket - 1, bucket, bucket + 1)
+            for index, note in by_position.get((target_pitch, nearby), ())
+            if abs(note.start_time - target_time) < 0.001
+        )
+        match = min(candidates, default=None)
+        if match is None:
+            continue
+        note = match[1]
+        if "probability" in mod:
+            note.probability = float(mod["probability"])
+        if "velocity_deviation" in mod:
+            note.velocity_deviation = float(mod["velocity_deviation"])
+        if "release_velocity" in mod:
+            note.release_velocity = float(mod["release_velocity"])
+        if "velocity" in mod:
+            note.velocity = float(mod["velocity"])
+        if "mute" in mod:
+            note.mute = bool(mod["mute"])
+        modified_count += 1
 
     clip.apply_note_modifications(notes)
     return {
@@ -1006,25 +1046,53 @@ def replace_all_notes(control_surface, params):
         raise ValueError("No clip in track {0}, slot {1}".format(
             params["track_index"], params["clip_index"]))
 
-    notes_data = params.get("notes", [])
-
-    clip.remove_notes_extended(from_pitch=0, pitch_span=128, from_time=0, time_span=999999)
+    notes_data = params.get("notes")
+    if not isinstance(notes_data, list):
+        raise ValueError("Expected a list of notes")
 
     specs = []
-    for note in notes_data:
-        spec = MidiNoteSpecification(
-            pitch=int(note["pitch"]),
-            start_time=float(note["start_time"]),
-            duration=float(note["duration"]),
-            velocity=float(note.get("velocity", 100)),
-            mute=bool(note.get("mute", False)),
-            probability=float(note.get("probability", 1.0)),
-            velocity_deviation=float(note.get("velocity_deviation", 0.0)),
-            release_velocity=float(note.get("release_velocity", 64.0)),
-        )
-        specs.append(spec)
+    for index, note in enumerate(notes_data):
+        if not isinstance(note, dict) or not {"pitch", "start_time", "duration"} <= note.keys():
+            raise ValueError("Note {} requires pitch, start_time and duration".format(index))
+        pitch = float(note["pitch"])
+        start = float(note["start_time"])
+        duration = float(note["duration"])
+        velocity = float(note.get("velocity", 100))
+        probability = float(note.get("probability", 1.0))
+        deviation = float(note.get("velocity_deviation", 0))
+        release = float(note.get("release_velocity", 64))
+        if not (pitch.is_integer() and 0 <= pitch <= 127 and math.isfinite(start)
+                and math.isfinite(duration) and duration > 0 and 0 <= velocity <= 127
+                and 0 <= probability <= 1 and -127 <= deviation <= 127 and 0 <= release <= 127):
+            raise ValueError("Invalid values for note {}".format(index))
+        specs.append(MidiNoteSpecification(
+            pitch=int(pitch), start_time=start, duration=duration, velocity=velocity,
+            mute=bool(note.get("mute", False)), probability=probability,
+            velocity_deviation=deviation, release_velocity=release,
+        ))
 
-    clip.add_new_notes(tuple(specs))
+    notes = _all_notes(clip)
+    originals = tuple(
+        MidiNoteSpecification(
+            pitch=n.pitch, start_time=n.start_time, duration=n.duration, velocity=n.velocity,
+            mute=n.mute, probability=n.probability, velocity_deviation=n.velocity_deviation,
+            release_velocity=n.release_velocity,
+        )
+        for n in notes
+    )
+    _remove_all_notes(clip, notes)
+    try:
+        if specs:
+            clip.add_new_notes(tuple(specs))
+    except Exception:
+        # Live may have inserted part of the batch before raising.
+        try:
+            _remove_all_notes(clip)
+            if originals:
+                clip.add_new_notes(originals)
+        except Exception as restore_error:
+            raise RuntimeError("Note replacement and restoration both failed") from restore_error
+        raise
     return {
         "track_index": int(params["track_index"]),
         "clip_index": int(params["clip_index"]),

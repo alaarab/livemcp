@@ -395,51 +395,15 @@ def set_track_monitoring(control_surface, params):
 
 def set_track_input_routing(control_surface, params):
     """Set the input routing type and optionally channel for a track."""
-    track_index = params.get("track_index")
-    routing_type_name = params.get("routing_type_name")
-    routing_channel_name = params.get("routing_channel_name")
-    if track_index is None:
-        raise ValueError("Missing required parameter: track_index")
-    if routing_type_name is None:
-        raise ValueError("Missing required parameter: routing_type_name")
-    track_index = int(track_index)
-    song = control_surface.song()
-
-    if track_index < 0 or track_index >= len(song.tracks):
-        raise ValueError("Track index {0} out of range (0-{1})".format(
-            track_index, len(song.tracks) - 1))
-
-    track = song.tracks[track_index]
-
-    matched_type = None
-    for rt in track.available_input_routing_types:
-        if rt.display_name == routing_type_name:
-            matched_type = rt
-            break
-    if matched_type is None:
-        raise ValueError("Input routing type '{0}' not found".format(routing_type_name))
-
-    track.input_routing_type = matched_type
-
-    if routing_channel_name is not None:
-        matched_channel = None
-        for ch in track.available_input_routing_channels:
-            if ch.display_name == routing_channel_name:
-                matched_channel = ch
-                break
-        if matched_channel is None:
-            raise ValueError("Input routing channel '{0}' not found".format(routing_channel_name))
-        track.input_routing_channel = matched_channel
-
-    return {
-        "track_index": track_index,
-        "input_routing_type": track.input_routing_type.display_name,
-        "input_routing_channel": track.input_routing_channel.display_name,
-    }
+    return _set_track_routing(control_surface, params, "input")
 
 
 def set_track_output_routing(control_surface, params):
     """Set the output routing type and optionally channel for a track."""
+    return _set_track_routing(control_surface, params, "output")
+
+
+def _set_track_routing(control_surface, params, direction):
     track_index = params.get("track_index")
     routing_type_name = params.get("routing_type_name")
     routing_channel_name = params.get("routing_channel_name")
@@ -456,30 +420,34 @@ def set_track_output_routing(control_surface, params):
 
     track = song.tracks[track_index]
 
-    matched_type = None
-    for rt in track.available_output_routing_types:
-        if rt.display_name == routing_type_name:
-            matched_type = rt
-            break
+    type_attr = direction + "_routing_type"
+    channel_attr = direction + "_routing_channel"
+    types = getattr(track, "available_" + type_attr + "s")
+    matched_type = next((t for t in types if t.display_name == routing_type_name), None)
     if matched_type is None:
-        raise ValueError("Output routing type '{0}' not found".format(routing_type_name))
+        raise ValueError("{} routing type '{}' not found".format(direction.title(), routing_type_name))
 
-    track.output_routing_type = matched_type
-
+    original_type = getattr(track, type_attr)
+    original_channel = getattr(track, channel_attr)
+    setattr(track, type_attr, matched_type)
     if routing_channel_name is not None:
-        matched_channel = None
-        for ch in track.available_output_routing_channels:
-            if ch.display_name == routing_channel_name:
-                matched_channel = ch
-                break
-        if matched_channel is None:
-            raise ValueError("Output routing channel '{0}' not found".format(routing_channel_name))
-        track.output_routing_channel = matched_channel
+        # The available channels depend on the newly selected routing type.
+        try:
+            channels = getattr(track, "available_" + channel_attr + "s")
+            channel = next((c for c in channels if c.display_name == routing_channel_name), None)
+            if channel is None:
+                raise ValueError("{} routing channel '{}' not found".format(
+                    direction.title(), routing_channel_name))
+            setattr(track, channel_attr, channel)
+        except Exception:
+            setattr(track, type_attr, original_type)
+            setattr(track, channel_attr, original_channel)
+            raise
 
     return {
         "track_index": track_index,
-        "output_routing_type": track.output_routing_type.display_name,
-        "output_routing_channel": track.output_routing_channel.display_name,
+        type_attr: getattr(track, type_attr).display_name,
+        channel_attr: getattr(track, channel_attr).display_name,
     }
 
 

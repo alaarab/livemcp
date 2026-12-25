@@ -84,6 +84,25 @@ class MaxBridgeClientTests(unittest.TestCase):
             {"expected_id": 1, "response_id": 99},
         )
 
+    def test_receive_timeout_during_listing_retries_with_named_boxes(self):
+        from unittest import mock
+        from remote_script.LiveMCP.handlers import max as handlers
+
+        client = MaxBridgeClient()
+        first = _FakeSocket(b'{"id":1,"status":"success","result":{"box_count":8}}\n')
+        stalled = _FakeSocket(None)
+        stalled.recv = mock.Mock(side_effect=TimeoutError("stalled listing"))
+        last = _FakeSocket(b'{"id":3,"status":"success","result":{"boxes":[{"box_id":"gain"}]}}\n')
+        client._open_socket = mock.Mock(side_effect=[first, stalled, last])
+        session = ({"selected_device": {}}, client, {"bridge_session_id": "one"})
+        with mock.patch.object(handlers, "_resolve_bridge_session", return_value=session):
+            result = handlers.list_patcher_boxes(None, {})
+        self.assertEqual(json.loads(stalled._sent[0])["type"], "list_boxes")
+        self.assertEqual(json.loads(last._sent[0])["type"], "list_named_boxes")
+        self.assertEqual(result["fallback_reason"], "max/bridge-timeout")
+        self.assertEqual(result["boxes"], [{"box_id": "gain"}])
+        self.assertFalse(result["complete"])
+
     def test_send_command_maps_structured_bridge_error(self):
         response = json.dumps(
             {
@@ -104,6 +123,23 @@ class MaxBridgeClientTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.code, "max/unsupported-attr")
         self.assertEqual(raised.exception.details, {"attr": "filename"})
+
+    def test_stalled_discovery_still_returns_live_info_within_probe_budget(self):
+        from types import SimpleNamespace
+        from remote_script.LiveMCP.handlers.session import get_livemcp_info
+
+        class StalledSocket(_FakeSocket):
+            def recv(self, _size):
+                raise TimeoutError("no reply")
+
+        peer = StalledSocket(None)
+        client = MaxBridgeClient()
+        client._open_socket = lambda: peer
+        surface = SimpleNamespace(_server=SimpleNamespace(get_max_bridge_info=client.get_info))
+        info = get_livemcp_info(surface, {})
+        self.assertEqual(info["transport"], "tcp-json-lines")
+        self.assertFalse(info["max_bridge"]["reachable"])
+        self.assertLess(peer.timeout, 2)
 
     def test_get_info_rejects_unsupported_protocol_version(self):
         response = json.dumps(

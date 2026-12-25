@@ -106,6 +106,9 @@ uv run livemcp --sync-docs
 That crawls the configured official sources, stores raw HTML under `~/.cache/livemcp/docs/raw/`,
 and builds a local SQLite full-text index at `~/.cache/livemcp/docs/docs.sqlite3`.
 
+If pages fail to load, the snapshot you already have stays in place, unless the new
+crawl holds more pages. The command prints the errors and exits with status 1.
+
 Current sources:
 
 - `ableton-live-manual-12`
@@ -180,10 +183,13 @@ uv run livemcp --launch-ableton
 uv run livemcp --quit-ableton
 ```
 
-`--restart-ableton` clears `remote_script/__pycache__`, removes Ableton crash-recovery markers
-from `~/Library/Preferences/Ableton/Live */`, quits Live, relaunches the detected Ableton app,
-accepts common crash/restore dialogs when macOS Accessibility is available, and waits for the
-LiveMCP socket on port `9877`.
+Quit and restart leave save dialogs for you to answer and keep recovery files intact.
+Use `--discard-unsaved` only if you accept losing unsaved changes. This allows the helper
+to dismiss a discard prompt and force-close the selected Live instance if it stalls.
+`--no-force` remains available for an explicit normal quit.
+
+Restart clears the remote script bytecode cache, relaunches the detected app,
+and waits for LiveMCP on port `9877`.
 
 If the installed Ableton-side copy is missing or out of sync, restart also repairs it before relaunching Live.
 
@@ -457,6 +463,10 @@ These are meant for controller-style reads where a client wants stable Ableton s
 V1 Max bridge note: the currently selected Max device must be bridge-enabled and
 host the local bridge runtime itself. The packaged `LiveMCP Bridge Probe.amxd`
 in the User Library `Max Audio Effect/_Debug` folder does this today.
+Running `--install-max-bridge` again updates the sidecar files and keeps your saved device.
+Add `--replace-probe` to generate a fresh device and save the previous one alongside it
+as a uniquely named `.bak` file.
+
 Non-bridge-enabled third-party M4L devices remain explicit unsupported cases
 rather than falling back to GUI scripting.
 
@@ -541,7 +551,7 @@ For reproducible local verification from a fresh checkout:
 # Install lint/test tooling declared in pyproject.toml
 uv sync --group dev
 
-# Unit tests
+# Unit tests (Node.js also enables the Max runtime tests)
 uv run python -m unittest discover -s tests -v
 
 # Live bridge integration tests (requires Ableton + the LiveMCP remote script)

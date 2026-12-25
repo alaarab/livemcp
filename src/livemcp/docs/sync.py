@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Iterable
+from urllib.error import HTTPError
 from urllib.parse import urldefrag, urljoin, urlparse
 from urllib.request import Request, urlopen
 
@@ -242,32 +244,37 @@ def _fetch_html(url: str) -> str:
 def _crawl_source(
     source: DocSource,
     index: DocsIndex,
+    staging: Path,
     delay_seconds: float,
-) -> tuple[list[dict[str, object]], list[dict[str, str]]]:
-    queue = deque(source.seed_urls)
-    visited: set[str] = set()
+) -> tuple[list[dict[str, object]], list[dict[str, str]], bool]:
+    """Return the pages, all errors, and whether any page may have been missed.
+
+    A page the site reports as gone is an error but not a missed page, so one
+    dead link cannot block every later refresh.
+    """
+    queue = deque(url for url in source.seed_urls if source.matches(url))
+    queued = set(queue)
+    fetched = 0
     pages: list[dict[str, object]] = []
     errors: list[dict[str, str]] = []
+    missed = False
 
-    while queue and len(visited) < source.max_pages:
+    while queue and fetched < source.max_pages:
         current = queue.popleft()
-        if current in visited or not source.matches(current):
-            continue
-
+        fetched += 1
         try:
             html = _fetch_html(current)
             parsed = _parse_document(html, current)
             local_path = _local_path_for(index, source.source_id, current)
-            local_path.write_text(html, encoding="utf-8")
+            (staging / local_path.name).write_text(html, encoding="utf-8")
         except Exception as exc:
-            visited.add(current)
+            missed = missed or not (isinstance(exc, HTTPError) and exc.code in (404, 410))
             errors.append({"url": current, "error": str(exc)})
             continue
 
         chunks = _chunk_blocks(parsed.blocks)
         text_content = "\n\n".join(chunk["content"] for chunk in chunks)
         if not text_content:
-            visited.add(current)
             continue
 
         pages.append(
@@ -281,17 +288,17 @@ def _crawl_source(
                 "chunks": chunks,
             }
         )
-        visited.add(current)
 
         for href in parsed.links:
             normalized = _normalize_url(current, href)
-            if normalized and normalized not in visited and source.matches(normalized):
+            if normalized and normalized not in queued and source.matches(normalized):
+                queued.add(normalized)
                 queue.append(normalized)
 
         if delay_seconds > 0:
             time.sleep(delay_seconds)
 
-    return pages, errors
+    return pages, errors, missed
 
 
 def sync_docs(
@@ -311,14 +318,28 @@ def sync_docs(
         raise ValueError("No docs sources selected for sync")
 
     synced_at = datetime.now(timezone.utc).isoformat()
+    success = True
+    previous = {item["source_id"]: item for item in index.get_status()["configured_sources"]}
     results: list[dict[str, object]] = []
     for source in selected_sources:
-        pages, errors = _crawl_source(source, index=index, delay_seconds=delay_seconds)
-        counts = index.replace_source(source.source_id, synced_at=synced_at, pages=pages)
+        counts = previous[source.source_id]
+        with TemporaryDirectory(dir=index.raw_root) as temp_dir:
+            staging = Path(temp_dir)
+            pages, errors, missed = _crawl_source(source, index, staging, delay_seconds)
+            # An incomplete crawl may only replace a snapshot that holds less.
+            updated = bool(pages) and (not missed or len(pages) > counts["page_count"])
+            if updated:
+                for page in pages:
+                    local_path = Path(str(page["local_path"]))
+                    (staging / local_path.name).replace(local_path)
+                counts = index.replace_source(source.source_id, synced_at=synced_at, pages=pages)
+        success = success and updated and not missed
         results.append(
             {
                 "source_id": source.source_id,
                 "label": source.label,
+                "updated": updated,
+                "fetched_page_count": len(pages),
                 "page_count": counts["page_count"],
                 "chunk_count": counts["chunk_count"],
                 "error_count": len(errors),
@@ -328,7 +349,8 @@ def sync_docs(
 
     status = index.get_status()
     return {
-        "synced_at": synced_at,
+        "success": success,
+        "synced_at": synced_at if success else None,
         "sources": results,
         "status": status,
         "selected_sources": [source.source_id for source in selected_sources],

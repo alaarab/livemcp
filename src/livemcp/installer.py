@@ -6,8 +6,10 @@ import platform
 import re
 import shutil
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
+from ._staging import staged_install
 from .max_bridge_device import (
     BRIDGE_DEVICE_FILENAME,
     BRIDGE_RUNTIME_FILENAME,
@@ -120,12 +122,7 @@ def _find_all_ableton():
 
 
 def _remove_old(target_dir):
-    livemcp = target_dir / "LiveMCP"
-    if livemcp.is_symlink():
-        livemcp.unlink()
-    elif livemcp.is_dir():
-        shutil.rmtree(livemcp)
-
+    """Remove only the legacy link after a successful installation."""
     abletonmcp = target_dir / "AbletonMCP"
     if abletonmcp.is_symlink():
         abletonmcp.unlink()
@@ -148,6 +145,7 @@ def _iter_remote_script_files(path: Path):
         file_path
         for file_path in path.rglob("*")
         if file_path.is_file() and "__pycache__" not in file_path.parts
+        and file_path.suffix not in {".pyc", ".pyo"}
     )
 
 
@@ -242,14 +240,24 @@ def install(use_symlink: bool | None = None):
 
     print(f"Found Ableton at: {target}")
 
-    _remove_old(target)
-
     dest = target / "LiveMCP"
+    updating = dest.is_dir() or dest.is_symlink()
+    with (staged_install(target, [dest.name]) if updating else nullcontext(target)) as directory:
+        candidate = directory / dest.name
+        if use_symlink:
+            os.symlink(source, candidate)
+        else:
+            _copy_remote_script(source, candidate)
+        if updating:
+            expected = _hash_remote_script_tree(source)
+            if (not (candidate / "__init__.py").is_file() or not expected
+                    or _hash_remote_script_tree(candidate) != expected):
+                raise RuntimeError("Incomplete remote script update. Previous install kept.")
+
+    _remove_old(target)
     if use_symlink:
-        os.symlink(source, dest)
         print(f"Symlinked: {dest} -> {source}")
     else:
-        _copy_remote_script(source, dest)
         count = sum(1 for _ in dest.rglob("*.py"))
         print(f"Copied {count} files to: {dest}")
 
@@ -278,10 +286,11 @@ def get_max_bridge_status(root: Path | None = None) -> dict:
     }
 
 
-def install_max_bridge(root: Path | None = None) -> dict:
+def install_max_bridge(root: Path | None = None, *, replace_device: bool = False) -> dict:
     """Install the bridge probe device and sidecar assets into the User Library."""
-    result = write_probe_device(root=root)
-    print(f"Installed {BRIDGE_DEVICE_FILENAME} to: {result['device_path']}")
+    result = write_probe_device(root=root, replace_device=replace_device)
+    action = "Kept your saved" if result["device_preserved"] else "Installed"
+    print(f"{action} {BRIDGE_DEVICE_FILENAME} at: {result['device_path']}")
     for asset_path in result["asset_paths"]:
         print(f"Installed bridge asset: {asset_path}")
     print()

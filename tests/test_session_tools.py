@@ -176,6 +176,41 @@ class SessionToolTests(unittest.TestCase):
             result["suggested_next_steps"],
         )
 
+    @mock.patch("livemcp.tools.session.get_livemcp_status", return_value={"remote_reachable": True})
+    @mock.patch("livemcp.tools.session.get_selected_track", return_value={"index": 0, "name": "A"})
+    @mock.patch("livemcp.tools.session.get_selected_device")
+    def test_confirmation_cannot_mix_two_selections(self, get_device, _track, _status):
+        get_device.return_value = {"selected_device": {
+            "track_scope": "track", "track_index": 1, "track_name": "B",
+            "device_index": 0, "device_name": "Filter",
+        }}
+        result = session.confirm_validation_target(track_name="A", device_name="Filter")
+        self.assertFalse(result["matches"])
+        self.assertEqual(result["selected_track"], {"index": 1, "name": "B"})
+        self.assertTrue(session.confirm_validation_target(track_index=1, device_name="Filter")["matches"])
+
+    @mock.patch("livemcp.tools.session.get_livemcp_status", return_value={
+        "remote_reachable": True, "max_bridge": {"reachable": True}})
+    @mock.patch("livemcp.tools.session.get_selected_track", return_value={"index": 0, "name": "A"})
+    @mock.patch("livemcp.tools.session.get_selected_device")
+    @mock.patch("livemcp.tools.session.get_selected_max_device")
+    def test_max_readiness_requires_matching_readable_session(self, max_device, device, _track, _status):
+        selection = {"track_scope": "track", "track_index": 0, "device_index": 0,
+                     "track_name": "A", "device_name": "Probe", "class_name": "MaxDevice"}
+        device.return_value = {"selected_device": selection}
+        valid = {"selected_device": selection, "supported": True, "bridge_attached": True,
+                 "bridge_session_id": "session", "bridge_capabilities": {"patcher_read": True}}
+        for change in ({"supported": False}, {"bridge_attached": False}, {"bridge_session_id": None},
+                       {"bridge_capabilities": {"patcher_read": False}},
+                       {"selected_device": {**selection, "track_index": 1}}):
+            with self.subTest(change=change):
+                max_device.return_value = {**valid, **change}
+                result = session.get_validation_readiness()
+                self.assertTrue(result["ready_for_live_validation"])
+                self.assertFalse(result["ready_for_max_inspection"])
+        max_device.return_value = valid
+        self.assertTrue(session.get_validation_readiness()["ready_for_max_inspection"])
+
     @mock.patch("livemcp.tools.session.get_validation_readiness")
     def test_confirm_validation_target_reports_success(self, get_validation_readiness):
         get_validation_readiness.return_value = {

@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from livemcp.connection import AbletonConnection, MESSAGE_TERMINATOR
 from livemcp.errors import RemoteCommandError
+from livemcp.mcp_handlers import mcp_handler
 
 
 def _always_readable_fd(owner):
@@ -67,7 +68,9 @@ class BlockingFakeSocket:
         finally:
             self._sending = False
 
-    def recv(self, _size):
+    def recv(self, _size, flags=0):
+        if flags == socket.MSG_PEEK:
+            return b"\x00"  # The connection is still open.
         deadline = time.time() + 1.0
         while not self._responses and time.time() < deadline:
             time.sleep(0.01)
@@ -104,7 +107,9 @@ class ScriptedFakeSocket:
         if response is not None:
             self._responses.append(json.dumps(response).encode("utf-8") + MESSAGE_TERMINATOR)
 
-    def recv(self, _size):
+    def recv(self, _size, flags=0):
+        if flags == socket.MSG_PEEK:
+            return b"\x00"  # The connection is still open.
         if not self._responses:
             return b""
         return self._responses.pop(0)
@@ -114,6 +119,20 @@ class ScriptedFakeSocket:
 
 
 class AbletonConnectionTests(unittest.TestCase):
+    def test_edit_reconnects_first_when_live_closed_the_idle_connection(self):
+        connection = AbletonConnection()
+        stale, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        connection._socket = stale
+        self.assertFalse(connection._peer_closed())
+        peer.close()
+        fresh = ScriptedFakeSocket(
+            lambda request, _count: {"id": request["id"], "status": "success", "result": {"ok": True}}
+        )
+        connection._open_socket = lambda: fresh
+        self.assertEqual(connection.send_command("set_tempo", {"tempo": 120}), {"ok": True})
+        self.assertEqual(sum(b"set_tempo" in payload for payload in fresh.sent_payloads), 1)
+
     def test_send_command_serializes_access_to_shared_socket(self):
         connection = AbletonConnection()
         fake_socket = BlockingFakeSocket()
@@ -146,6 +165,25 @@ class AbletonConnectionTests(unittest.TestCase):
         self.assertTrue(all(payload.endswith(MESSAGE_TERMINATOR) for payload in fake_socket.sent_payloads))
         payload_ids = [json.loads(payload.rstrip(MESSAGE_TERMINATOR).decode("utf-8"))["id"] for payload in fake_socket.sent_payloads]
         self.assertEqual(payload_ids, [1, 2])
+
+    def test_lost_delete_reply_does_not_delete_the_next_track(self):
+        connection = AbletonConnection()
+        tracks = ["A", "B", "C"]
+
+        def respond(request, _count):
+            if request["type"] == "delete_track":
+                tracks.pop(request["params"]["track_index"])
+                return None
+            return {"status": "success", "result": {}}
+
+        connection._open_socket = lambda: ScriptedFakeSocket(respond)
+        with self.assertRaises(RemoteCommandError) as raised:
+            connection.send_command("delete_track", {"track_index": 0})
+
+        self.assertEqual(tracks, ["B", "C"])
+        self.assertIsNone(connection._socket)
+        self.assertEqual(raised.exception.code, "live/outcome-unknown")
+        self.assertTrue(raised.exception.details["may_have_completed"])
 
     def test_send_command_retries_after_response_id_mismatch(self):
         connection = AbletonConnection()
@@ -197,6 +235,32 @@ class AbletonConnectionTests(unittest.TestCase):
                     command_ids.append(command["id"])
 
         self.assertEqual(command_ids, [1, 1])
+
+    def test_lost_acknowledgment_preserves_outcome_at_mcp_boundary(self):
+        connection = AbletonConnection()
+        edits = []
+
+        def respond(request, _count):
+            if request["type"] == "delete_track":
+                edits.append(request["params"]["track_index"])
+                return None
+            return {"status": "success", "id": request["id"], "result": {}}
+
+        connection._open_socket = lambda: ScriptedFakeSocket(respond)
+
+        def delete_track(track_index: int) -> dict:
+            return connection.send_command("delete_track", {"track_index": track_index})
+
+        tool = mcp_handler(delete_track, ValueError)
+        with self.assertRaises(ValueError) as raised:
+            tool(0)
+        self.assertEqual(edits, [0])
+        message, metadata = str(raised.exception).rsplit("\n", 1)
+        self.assertIn("may have completed", message)
+        self.assertEqual(json.loads(metadata), {
+            "code": "live/outcome-unknown",
+            "details": {"command": "delete_track", "may_have_completed": True},
+        })
 
     def test_send_command_accepts_legacy_response_without_request_id(self):
         connection = AbletonConnection()

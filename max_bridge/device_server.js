@@ -110,7 +110,8 @@ async function forwardToRuntime(payload, socket) {
       )
     );
     pending.delete(pendingKey);
-  }, 10000);
+  // Give the remote script time to request named boxes before its own deadline.
+  }, payload.type === "list_boxes" ? 4500 : 10000);
 
   pending.set(pendingKey, {
     socket,

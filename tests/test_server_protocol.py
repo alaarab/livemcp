@@ -1,7 +1,10 @@
 import json
 import sys
 import unittest
+import threading
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -53,6 +56,45 @@ class FakeThread:
 
 
 class ServerProtocolTests(unittest.TestCase):
+    @mock.patch("remote_script.LiveMCP.server.socket.socket")
+    def test_bind_failure_closes_socket_and_propagates(self, socket):
+        server = LiveMCPServer(FakeControlSurface())
+        socket.return_value.bind.side_effect = OSError("address in use")
+        with self.assertRaisesRegex(OSError, "address in use"):
+            server.start()
+        socket.return_value.close.assert_called_once()
+        self.assertFalse(server._running)
+
+    def test_delete_locator_waits_for_playhead_and_checks_target(self):
+        for scenario in ("normal", "moved", "wrong_toggle"):
+            with self.subTest(scenario=scenario):
+                surface = FakeControlSurface()
+                cues = [SimpleNamespace(time=4), SimpleNamespace(time=8)]
+                song = SimpleNamespace(current_song_time=4, cue_points=cues, is_playing=False)
+                surface.song = lambda: song
+                previous = 4
+
+                def schedule(delay, callback):
+                    nonlocal previous
+                    if delay:
+                        previous = song.current_song_time
+                        if scenario == "moved":
+                            song.current_song_time = 10
+                    callback()
+
+                def toggle():
+                    beat = 4 if scenario == "wrong_toggle" else previous
+                    cues.remove(next(cue for cue in cues if cue.time == beat))
+
+                surface.schedule_message = schedule
+                song.set_or_delete_cue = toggle
+                result = LiveMCPServer(surface)._dispatch({
+                    "type": "delete_locator", "params": {"index": 1},
+                })
+                self.assertEqual(result["deleted"], scenario == "normal")
+                if scenario != "wrong_toggle":
+                    self.assertEqual([c.time for c in cues], [4] if scenario == "normal" else [4, 8])
+
     def test_handle_client_processes_multiple_newline_delimited_commands(self):
         server = LiveMCPServer(FakeControlSurface())
         server._running = True
@@ -127,6 +169,46 @@ class ServerProtocolTests(unittest.TestCase):
                 }
             ],
         )
+
+    @mock.patch("remote_script.LiveMCP.server.RESPONSE_TIMEOUT", 0)
+    def test_expired_write_cannot_run_on_a_later_tick(self):
+        surface = FakeControlSurface()
+        pending = []
+        surface.schedule_message = lambda delay, callback: pending.append(callback)
+        server = LiveMCPServer(surface)
+        edit = mock.Mock()
+        with self.assertRaises(LiveMCPError) as raised:
+            server._run_on_main_thread(edit, {})
+        self.assertEqual(raised.exception.code, "live/write-expired")
+        pending.pop()()
+        edit.assert_not_called()
+
+    @mock.patch("remote_script.LiveMCP.server.RESPONSE_TIMEOUT", 0.2)
+    def test_running_write_reports_uncertain_outcome(self):
+        surface = FakeControlSurface()
+        started = threading.Event()
+        release = threading.Event()
+        edits = []
+
+        def edit(_cs, _params):
+            started.set()
+            if release.wait(timeout=2):
+                edits.append(1)
+
+        def schedule(delay, callback):
+            self.worker = threading.Thread(target=callback)
+            self.worker.start()
+            self.assertTrue(started.wait(timeout=1))
+
+        surface.schedule_message = schedule
+        try:
+            with self.assertRaises(LiveMCPError) as raised:
+                LiveMCPServer(surface)._run_on_main_thread(edit, {})
+            self.assertTrue(raised.exception.details["may_have_completed"])
+        finally:
+            release.set()
+            self.worker.join(timeout=1)
+        self.assertEqual(edits, [1])
 
     def test_stop_closes_client_sockets_and_joins_threads(self):
         server = LiveMCPServer(FakeControlSurface())

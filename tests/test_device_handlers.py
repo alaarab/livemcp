@@ -16,6 +16,7 @@ here reject unknown attributes, the way the Live objects do.
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -248,6 +249,64 @@ def _swap_rig(honour_hotswap=True, at_end=False):
     browser = _SwapBrowser(view, honour_hotswap, at_end)
     browser.user_library.children = [_BrowserItem("My Gain v2.amxd")]
     return _SwapSurface(track, browser, view), track, browser
+
+
+class BrowserUriTests(unittest.TestCase):
+    uri = "query:UserLibrary#Presets:Audio%20Effects:Max%20Audio%20Effect:Foo.amxd"
+
+    def setUp(self):
+        self.surface, self.track, self.browser = _swap_rig()
+        self.browser.audio_effects = _BrowserItem("Audio Effects")
+        factory = _BrowserItem("Max Audio Effect")
+        factory.children = [_BrowserItem("Foo.amxd")]
+        self.browser.audio_effects.children = [factory]
+        folder = self.browser.user_library
+        for name in ("Presets", "Audio Effects", "Max Audio Effect", "Foo.amxd"):
+            folder.children = [_BrowserItem(name)]
+            folder = folder.children[0]
+        self.item = folder
+
+    def test_explicit_user_uri_beats_same_named_factory_device(self):
+        self.item.uri = self.uri.replace("%20", " ")
+        item = device_handlers.resolve_browser_item(self.browser, self.uri, self.surface.log_message)
+        self.assertIs(item, self.item)
+
+    def test_every_track_scope_avoids_unrelated_categories_for_user_paths_and_uris(self):
+        class LargeCategory:
+            traversals = 0
+
+            @property
+            def children(self):
+                self.traversals += 1
+                return (_BrowserItem(str(n)) for n in range(2000))
+
+        self.item.uri = self.uri
+        self.browser.instruments = LargeCategory()
+        self.browser.load_item = mock.Mock()
+        song = self.surface.song()
+        song.master_track = mock.Mock()
+        song.return_tracks = [mock.Mock()]
+        self.track.name = "Audio"
+        for load, selector, track in (
+            (device_handlers.load_browser_item, {"track_index": 0}, self.track),
+            (device_handlers.load_device_on_master, {}, song.master_track),
+            (device_handlers.load_device_on_return, {"return_index": 0}, song.return_tracks[0]),
+        ):
+            for uri in (self.uri, "user_library/Presets/Audio Effects/Max Audio Effect/Foo.amxd"):
+                with self.subTest(handler=load.__name__, uri=uri):
+                    self.browser.load_item.reset_mock()
+                    load(self.surface, {**selector, "uri": uri})
+                    self.assertIs(song.view.selected_track, track)
+                    self.browser.load_item.assert_called_once_with(self.item)
+                    self.assertEqual(self.browser.instruments.traversals, 0)
+
+    def test_wrong_uri_at_exact_path_does_not_fall_back_to_a_name(self):
+        self.item.uri = self.uri.replace("Presets:", "Archive:")
+        with self.assertRaisesRegex(ValueError, "Browser item not found"):
+            device_handlers.replace_device(
+                self.surface, {"track_index": 0, "device_index": 1, "uri": self.uri})
+        self.assertFalse(self.browser.loaded_with_target)
+        self.assertEqual(self.track.devices[1].name, "My Gain")
 
 
 class ReplaceDeviceTests(unittest.TestCase):

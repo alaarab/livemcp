@@ -15,7 +15,11 @@ class LiveMCP(ControlSurface):
         super().__init__(c_instance)
         self._song = self.song()
         self._server = LiveMCPServer(self)
-        self._server.start()
+        try:
+            self._server.start()
+        except Exception as exc:
+            self.show_message("LiveMCP: Failed to start server: {0}".format(exc))
+            raise
         self.show_message("LiveMCP: Server started on port 9877")
         self.log_message("LiveMCP: Initialized successfully")
 

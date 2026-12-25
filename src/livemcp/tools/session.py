@@ -9,6 +9,7 @@ from .. import __version__
 from ..connection import get_connection, probe_command
 from ..installer import get_install_status
 from ..protocol import TRANSPORT_PROTOCOL_VERSION
+from .max import get_selected_max_device
 
 
 class SessionInfo(TypedDict, total=False):
@@ -91,7 +92,7 @@ class ApplicationDialogInfo(TypedDict, total=False):
 
 
 class MainViewsInfo(TypedDict):
-    view_names: list[str]
+    available_main_views: list[str]
 
 
 class ViewVisibilityInfo(TypedDict):
@@ -674,7 +675,22 @@ def get_validation_readiness() -> ValidationReadinessInfo:
 
         try:
             device_info = get_selected_device()
-            result["selected_device"] = device_info.get("selected_device")
+            device = device_info.get("selected_device")
+            result["selected_device"] = device
+            # Track metadata and device selection are separate Live commands.
+            # Use the device's own track if the selection changed between them.
+            track = result["selected_track"] or {}
+            if device and (
+                ("track_index" in device and device["track_index"] != track.get("index"))
+                or ("track_name" in device and device["track_name"] != track.get("name"))
+                or device.get("track_scope", "track") != "track"
+            ):
+                current: SelectedTrackInfo = {}
+                if (index := device.get("track_index")) is not None:
+                    current["index"] = index
+                if (name := device.get("track_name")) is not None:
+                    current["name"] = name
+                result["selected_track"] = current or None
         except Exception as exc:
             result["selected_device_error"] = str(exc)
             result["warnings"].append("Could not read the currently selected device from Ableton.")
@@ -691,9 +707,31 @@ def get_validation_readiness() -> ValidationReadinessInfo:
         device_name = result["selected_device"].get("device_name") or "selected device"
         result["suggested_next_steps"].append(f"Ready for Live-side validation of {device_name}.")
 
+    selected = result["selected_device"]
+    if result["max_bridge_reachable"] and selected:
+        try:
+            context = get_selected_max_device()
+            attached = context.get("selected_device") or {}
+            identity = ("track_scope", "track_index", "track_name",
+                        "device_index", "device_name", "class_name")
+            result["ready_for_max_inspection"] = bool(
+                context.get("supported")
+                and context.get("bridge_attached")
+                and context.get("bridge_session_id")
+                and context.get("bridge_capabilities", {}).get("patcher_read")
+                and selected.get("device_index") is not None
+                and all(selected.get(key) == attached.get(key) for key in identity)
+            )
+        except Exception as exc:
+            result["warnings"].append(f"Could not verify Max device attachment. {exc}")
+
     if not result["max_bridge_reachable"]:
         result["suggested_next_steps"].append(
             "Max bridge is not attached; load or focus a bridge-enabled device session before using Max patcher inspection tools."
+        )
+    elif not result["ready_for_max_inspection"]:
+        result["suggested_next_steps"].append(
+            "Select a supported Max device with an attached session that permits patcher reads."
         )
     else:
         result["suggested_next_steps"].append(
@@ -702,9 +740,6 @@ def get_validation_readiness() -> ValidationReadinessInfo:
 
     result["ready_for_live_validation"] = bool(
         result["remote_reachable"] and result["selected_device"]
-    )
-    result["ready_for_max_inspection"] = bool(
-        result["ready_for_live_validation"] and result["max_bridge_reachable"]
     )
     return result
 
@@ -1013,10 +1048,8 @@ def create_locator() -> str:
 def delete_locator(index: int) -> str:
     """Delete a cue point (locator) by index.
 
-    Due to Ableton API limitations, deletion may require two calls:
-    1. First call positions the playhead at the cue point's time.
-    2. Second call actually deletes the cue point.
-    Check the 'deleted' field in the response.
+    Moves the playhead to the locator, so playback must be stopped. Check
+    'deleted' in the response. Older remote scripts may require a second call.
 
     Args:
         index: Zero-based index of the cue point to delete.
