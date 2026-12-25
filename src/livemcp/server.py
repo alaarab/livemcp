@@ -250,7 +250,10 @@ def main(argv: list[str] | None = None):
     elif args.sync_docs:
         import json
 
-        print(json.dumps(sync_docs(source_ids=args.docs_source), indent=2))
+        result = sync_docs(source_ids=args.docs_source)
+        print(json.dumps(result, indent=2))
+        if result.get("success") is False:
+            raise SystemExit(1)
     elif args.docs_status:
         print(DocsIndex().dumps_status())
     else:

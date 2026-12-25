@@ -106,6 +106,9 @@ uv run livemcp --sync-docs
 That crawls the configured official sources, stores raw HTML under `~/.cache/livemcp/docs/raw/`,
 and builds a local SQLite full-text index at `~/.cache/livemcp/docs/docs.sqlite3`.
 
+If pages fail to load, the snapshot you already have stays in place, unless the new
+crawl holds more pages. The command prints the errors and exits with status 1.
+
 Current sources:
 
 - `ableton-live-manual-12`

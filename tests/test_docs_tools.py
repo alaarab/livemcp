@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -70,6 +71,43 @@ class DocsSyncTests(unittest.TestCase):
             chunk = index.get_chunk(search["results"][0]["chunk_id"])
             self.assertIn("session tempo", chunk["content"].lower())
             self.assertTrue(Path(chunk["local_path"]).exists())
+
+    def test_failed_refresh_keeps_snapshot_and_dead_links_do_not_block(self):
+        source = "ableton-live-manual-12"
+        root_html = f'<title>Live</title><main><p>Session overview</p><a href="{ABLETON_WARP}">a</a></main>'
+        warp_html = "<title>Warp</title><main><p>Warp markers</p></main>"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+
+            def sync(warp):
+                fetch = mock.patch(
+                    "livemcp.docs.sync._fetch_html",
+                    side_effect=lambda url: root_html if url == ABLETON_ROOT else warp(url),
+                )
+                with fetch:
+                    return sync_docs(source_ids=[source], root=root, delay_seconds=0)
+
+            def offline(url):
+                raise OSError("offline")
+
+            def gone(url):
+                raise HTTPError(url, 404, "Not Found", None, None)
+
+            first = sync(offline)
+            self.assertFalse(first["success"])
+            self.assertEqual(first["sources"][0]["page_count"], 1)
+            self.assertTrue(sync(lambda url: warp_html)["success"])
+
+            failed = sync(offline)
+            self.assertFalse(failed["success"])
+            self.assertFalse(failed["sources"][0]["updated"])
+            hit = DocsIndex(root=root).search("warp markers", source_id=source)["results"][0]
+            self.assertEqual(hit["title"], "Warp")
+
+            removed = sync(gone)
+            self.assertTrue(removed["success"])
+            self.assertEqual(removed["sources"][0]["page_count"], 1)
 
     def test_search_tool_serializes_results(self):
         with tempfile.TemporaryDirectory() as temp_dir:
