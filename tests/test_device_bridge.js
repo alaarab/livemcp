@@ -240,6 +240,37 @@ test("duplicate names and aliases colliding with private IDs fail closed", () =>
     }
 });
 
+test("private IDs cannot take over old names or be reused as names after deletion", () => {
+    const first = box("bridge_anon_2");
+    const patcher = { firstobject: first, remove: () => assert.fail("deleted the wrong box") };
+    const runtime = selectedBridge(patcher);
+    const list = () => runtime.handleRequest({ command: "list_boxes" }).result.boxes;
+    const original = list()[0].box_id;
+    assert.equal(original, "bridge_anon_2");
+    first.name = "level";
+    first.nextobject = box("gain");
+    const remove = id => runtime.handleRequest({ command: "delete_box", params: { box_id: id } });
+    assert.throws(() => remove(original), error => error.code === "max/box-not-found");
+
+    first.nextobject.name = "";
+    const privateId = list()[1].box_id;
+    assert.match(privateId, /^bridge_anon_.+_\d+$/);
+    const futureId = privateId.replace(/\d+$/, n => String(Number(n) + 1));
+    first.name = futureId;
+    assert.equal(list()[0].box_id, futureId);
+    first.name = "level";
+    first.nextobject = box("");
+    assert.notEqual(list()[1].box_id, futureId);
+    assert.throws(() => remove(futureId), error => error.code === "max/box-not-found");
+    first.nextobject.name = privateId;
+    assert.notEqual(list()[1].box_id, privateId);
+    assert.throws(() => remove(privateId), error => error.code === "max/ambiguous-box");
+
+    const other = selectedBridge({ firstobject: box("") });
+    const otherId = other.handleRequest({ command: "list_boxes" }).result.boxes[0].box_id;
+    assert.notEqual(otherId.replace(/\d+$/, ""), privateId.replace(/\d+$/, ""));
+});
+
 test("manual deletions leave only live IDs and one traversal per connection", () => {
     const first = box("in");
     const patcher = { firstobject: first, connect() {} };
@@ -309,11 +340,20 @@ test("Node forwards the edit deadline and ignores a late success after timeout",
     assert.equal(requests[0].deadline_ms, 6000);
     assert.equal(delay, 5000);
     expire();
+    const secondReplies = [];
+    const secondSocket = { write: text => secondReplies.push(JSON.parse(text)) };
+    await server.handleSocketMessage(JSON.stringify(payload), secondSocket);
+    assert.equal(requests.length, 2);
     handlers.bridge_response_json(JSON.stringify({ id: requests[0].id, status: "success" }));
+    assert.deepEqual(secondReplies, []);
+    handlers.bridge_response_json(JSON.stringify({
+        id: requests[1].id, status: "success", result: { box_id: "second" }
+    }));
+    assert.deepEqual(secondReplies, [{ id: 5, status: "success", result: { box_id: "second" } }]);
     assert.equal(replies.length, 1);
     assert.equal(replies[0].error.details.may_have_completed, true);
     payload.deadline_ms = 999;
     await server.handleSocketMessage(JSON.stringify(payload), socket);
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, 2);
     assert.equal(replies[1].error.details.may_have_completed, false);
 });

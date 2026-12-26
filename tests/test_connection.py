@@ -120,37 +120,87 @@ class ScriptedFakeSocket:
 
 
 class AbletonConnectionTests(unittest.TestCase):
-    def test_march_remote_never_receives_unsafe_edits(self):
-        connection = AbletonConnection()
-        version = 2
+    def test_unsafe_edits_require_protocol_four(self):
+        edits = (
+            ("replace_all_notes", {"track_index": 0, "clip_index": 0,
+                                   "notes": [{"pitch": 60, "start_time": 0}]}),
+            ("insert_clip_envelope_step", {"track_index": 0, "clip_index": 0,
+                                           "time": 0, "value": 0.75}),
+            ("delete_locator", {"index": 1}),
+            ("create_locator", {}),
+            ("duplicate_clip", {}),
+            ("duplicate_clip", {"overwrite": False}),
+        )
 
         def respond(request, _count):
             result = {"protocol_version": version} if request["type"] == "get_livemcp_info" else {}
             return {"status": "success", "id": request["id"], "result": result}
 
-        peer = ScriptedFakeSocket(respond)
-        with mock.patch.object(connection, "_open_socket", return_value=peer):
-            connection.send_command("get_track_info", {"track_index": 0})
-            connection.send_command("set_tempo", {"tempo": 110})
-            for command, params in (
-                ("replace_all_notes", {"track_index": 0, "clip_index": 0,
-                                       "notes": [{"pitch": 60, "start_time": 0}]}),
-                ("insert_clip_envelope_step", {"track_index": 0, "clip_index": 0,
-                                               "time": 0, "value": 0.75}),
-                ("delete_locator", {"index": 1}),
-                ("create_locator", {}),
-            ):
-                with self.subTest(command=command), self.assertRaisesRegex(
-                    RemoteCommandError, "livemcp --install.*restart"
-                ):
-                    connection.send_command(command, params)
-            self.assertEqual([json.loads(p)["type"] for p in peer.sent_payloads], [
-                "get_session_info", "get_livemcp_info", "get_track_info", "set_tempo",
-            ])
-            version = 3
+        connection = AbletonConnection()
+        for version in (1, 2, 3, 4):
             connection.disconnect()
-            connection.send_command("replace_all_notes", {"notes": []})
-            self.assertEqual(json.loads(peer.sent_payloads[-1])["type"], "replace_all_notes")
+            peer = ScriptedFakeSocket(respond)
+            with self.subTest(version=version), mock.patch.object(connection, "_open_socket", return_value=peer):
+                connection.send_command("get_track_info", {"track_index": 0})
+                connection.send_command("set_tempo", {"tempo": 110})
+                connection.send_command("duplicate_clip", {"overwrite": True})
+                for command, params in edits:
+                    if version == 4:
+                        connection.send_command(command, params)
+                    else:
+                        with self.subTest(command=command), self.assertRaisesRegex(
+                            RemoteCommandError, "livemcp --install.*restart"
+                        ):
+                            connection.send_command(command, params)
+                expected = ["get_session_info", "get_livemcp_info", "get_track_info",
+                            "set_tempo", "duplicate_clip"]
+                if version == 4:
+                    expected.extend(command for command, _ in edits)
+                self.assertEqual([json.loads(p)["type"] for p in peer.sent_payloads], expected)
+
+    def test_queued_edit_sends_original_wall_clock_expiry(self):
+        connection = AbletonConnection()
+        peer = ScriptedFakeSocket(lambda request, count: {"status": "success", "result": {}})
+        connection._socket = peer
+        with mock.patch("livemcp.connection.time") as clock:
+            clock.time.return_value = 100
+            clock.monotonic.return_value = 0
+
+            def acquire(timeout):
+                self.assertEqual(timeout, 15)
+                clock.time.return_value = 113
+                clock.monotonic.return_value = 13
+                return True
+
+            connection._request_lock = mock.Mock(acquire=acquire)
+            connection.send_command("delete_track", {"track_index": 0})
+        request = json.loads(peer.sent_payloads[0])
+        self.assertEqual(request["deadline_ms"], 115000)
+        self.assertEqual(request["params"], {"track_index": 0})
+
+    def test_legacy_max_edit_timeout_warns_without_replay(self):
+        connection = AbletonConnection()
+        peer = ScriptedFakeSocket(lambda request, count: {
+            "status": "error", "error": {"code": "max/bridge-timeout", "message": "Timed out"},
+        })
+        connection._socket = peer
+        connection._server_info = {"protocol_version": 3}
+        for command in ("create_box", "delete_patchline", "save_max_device", "list_patcher_boxes"):
+            with self.subTest(command=command), self.assertRaises(RemoteCommandError) as raised:
+                connection.send_command(command, {})
+            if command == "list_patcher_boxes":
+                self.assertEqual(raised.exception.code, "max/bridge-timeout")
+            else:
+                self.assertEqual(raised.exception.code, "max/outcome-unknown")
+                self.assertTrue(raised.exception.details["may_have_completed"])
+                self.assertIn("may have completed", str(raised.exception))
+        self.assertEqual(len(peer.sent_payloads), 4)
+        # Protocol 4 reports uncertainty itself. A discovery timeout is still a read failure.
+        connection._server_info = {"protocol_version": 4}
+        with self.assertRaises(RemoteCommandError) as raised:
+            connection.send_command("create_box", {})
+        self.assertEqual(raised.exception.code, "max/bridge-timeout")
+        self.assertEqual(len(peer.sent_payloads), 5)
 
     def test_queued_delete_expires_before_slow_listing_finishes(self):
         connection = AbletonConnection()

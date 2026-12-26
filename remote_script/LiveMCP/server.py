@@ -244,27 +244,38 @@ class LiveMCPServer:
         """Route a command to the appropriate handler."""
         cmd_type = command.get("type", "")
         params = command.get("params", {})
+        # Convert once so changes to the wall clock cannot extend queued work.
+        deadline = None
+        deadline_ms = command.get("deadline_ms")
+        if type(deadline_ms) in (int, float):
+            now = time.monotonic()
+            wall_ms = time.time() * 1000
+            if wall_ms - 86_400_000 <= deadline_ms <= wall_ms + 86_400_000:
+                deadline = now + (deadline_ms - wall_ms) / 1000.0
 
         if cmd_type in self._read_handlers:
             handler = self._read_handlers[cmd_type]
             if cmd_type in MAX_READ:
-                selection = self._run_on_main_thread(snapshot_selection, {}, write=False)
-                return handler(MaxRequest(self, selection), params)
+                selection = self._run_on_main_thread(
+                    snapshot_selection, {}, write=False, deadline=deadline
+                )
+                return handler(MaxRequest(self, selection, deadline), params)
             if cmd_type == "get_livemcp_info":
                 # Discovery also probes Max. Only the Live metadata belongs on the timer.
-                handler = partial(handler, max_bridge=self.get_max_bridge_info())
-            return self._run_on_main_thread(handler, params, write=False)
+                handler = partial(handler, max_bridge=self.get_max_bridge_info(deadline))
+            return self._run_on_main_thread(handler, params, write=False, deadline=deadline)
 
         if cmd_type in self._write_handlers:
             handler = self._write_handlers[cmd_type]
-            return self._run_on_main_thread(handler, params)
+            return self._run_on_main_thread(handler, params, deadline=deadline)
 
         raise ValueError("Unknown command: {0}".format(cmd_type))
 
-    def _run_on_main_thread(self, handler, params, write=True):
+    def _run_on_main_thread(self, handler, params, write=True, deadline=None):
         """Run inline on Live's thread, or queue a call and wait on the socket thread."""
         response = Future()
-        deadline = time.monotonic() + RESPONSE_TIMEOUT
+        local_limit = time.monotonic() + RESPONSE_TIMEOUT
+        deadline = local_limit if deadline is None else min(local_limit, deadline)
 
         def expired():
             if not write:
@@ -320,9 +331,11 @@ class LiveMCPServer:
                 with self._call_lock:
                     self._waiting.discard(response)
 
-    def get_max_bridge_info(self):
+    def get_max_bridge_info(self, deadline=None):
         """Return local Max bridge capability metadata."""
-        return self._max_bridge.get_info()
+        if deadline is None:
+            return self._max_bridge.get_info()
+        return self._max_bridge.get_info(deadline=deadline)
 
     def get_max_bridge_client(self):
         """Return the internal Max bridge client."""

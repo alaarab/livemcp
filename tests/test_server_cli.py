@@ -81,6 +81,22 @@ class ServerCliTests(unittest.TestCase):
         get_max_bridge_status.assert_called_once_with()
         self.assertIn('"probe_device_installed": true', stdout.getvalue().lower())
 
+    def test_launch_confirms_selected_listener_before_reporting_success(self):
+        app = "Ableton Live 12 Suite"
+        with (
+            mock.patch("livemcp.ableton.launch_ableton", return_value=app),
+            mock.patch("livemcp.ableton.wait_for_livemcp_socket") as ready,
+            mock.patch("sys.stdout", new=io.StringIO()) as stdout,
+        ):
+            ready.side_effect = [RuntimeError("Port conflict"), False, True]
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    server.main(["--launch-ableton"])
+                self.assertEqual(stdout.getvalue(), "")
+            server.main(["--launch-ableton"])
+            self.assertIn(f"Launched {app}", stdout.getvalue())
+            self.assertEqual(ready.call_args_list, [mock.call(app_name=app)] * 3)
+
     @mock.patch("livemcp.ableton.quit_ableton")
     def test_main_passes_no_force_to_quit_helper(self, quit_ableton):
         with mock.patch("sys.stdout", new=io.StringIO()):

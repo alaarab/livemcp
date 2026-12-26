@@ -238,9 +238,11 @@ def main(argv: list[str] | None = None):
         app_name = restart_ableton(force=args.discard_unsaved)
         print(f"Restarted {app_name} and confirmed LiveMCP is reachable on port 9877.")
     elif args.launch_ableton:
-        from .ableton import launch_ableton
+        from .ableton import launch_ableton, wait_for_livemcp_socket
 
         app_name = launch_ableton()
+        if not wait_for_livemcp_socket(app_name=app_name):
+            raise RuntimeError(f"LiveMCP did not become ready in {app_name} on port 9877.")
         print(f"Launched {app_name}.")
     elif args.quit_ableton:
         from .ableton import quit_ableton

@@ -156,6 +156,7 @@ class ServerProtocolTests(unittest.TestCase):
             replies = [json.loads(line) for line in data.splitlines()]
             self.assertEqual(replies[0]["error"], "Invalid JSON payload")
             self.assertEqual(replies[1]["result"]["tempo"], 120)
+            self.assertEqual(replies[2]["result"]["protocol_version"], 4)
             self.assertTrue(replies[2]["result"]["max_bridge"]["reachable"])
             self.assertEqual(replies[3]["result"]["tempo"], 130)
             self.assertEqual(replies[4]["result"]["tempo"], 130)
@@ -355,6 +356,78 @@ class ServerProtocolTests(unittest.TestCase):
             worker = self._worker(call)
             self.assertTrue(queued.wait(timeout=1), "Timed out waiting for queued call")
         return worker
+
+    def test_main_queue_cannot_extend_client_deadline(self):
+        server = LiveMCPServer(MainThreadSurface())
+        server._running = True
+        edit = server._write_handlers["delete_track"] = mock.Mock(return_value={})
+        request = {"type": "delete_track", "deadline_ms": 115000}
+        with mock.patch("remote_script.LiveMCP.server.time") as clock:
+            clock.time.return_value = 113
+            clock.monotonic.return_value = 13
+            _, result = self._queue_call(server, lambda: server._dispatch(request))
+            clock.monotonic.return_value = 17
+            server._drain()
+            error = result.exception(timeout=1)
+        self.assertIsInstance(error, LiveMCPError)
+        self.assertEqual(error.code, "live/write-expired")
+        self.assertFalse(error.details["may_have_completed"])
+        edit.assert_not_called()
+
+    def test_clock_skew_is_ignored_and_client_cannot_extend_local_limit(self):
+        server = LiveMCPServer(MainThreadSurface())
+        server._running = True
+        edit = server._write_handlers["delete_track"] = mock.Mock(return_value={"ok": True})
+        with mock.patch("remote_script.LiveMCP.server.time") as clock:
+            clock.time.return_value = 100000
+            clock.monotonic.return_value = 0
+            self.assertEqual(server._dispatch({"type": "delete_track", "deadline_ms": 1}), {"ok": True})
+            _, result = self._queue_call(server, lambda: server._dispatch(
+                {"type": "delete_track", "deadline_ms": 100060000}
+            ))
+            clock.monotonic.return_value = 15
+            server._drain()
+            self.assertEqual(result.exception(timeout=1).code, "live/write-expired")
+        edit.assert_called_once()
+
+    def test_max_discovery_and_creation_share_original_expiry(self):
+        request = {"type": "create_box", "deadline_ms": 115000,
+                   "params": {"classname": "message", "left": 0, "top": 0}}
+        for delay in (2, 4):
+            server = LiveMCPServer(MainThreadSurface())
+            sent = []
+            with (
+                self.subTest(delay=delay),
+                mock.patch("remote_script.LiveMCP.server.time") as clock,
+                mock.patch("remote_script.LiveMCP.max_bridge.client.time", clock),
+                mock.patch.object(server._max_bridge, "_open_socket") as connect,
+            ):
+                clock.time.return_value = 112
+                clock.monotonic.return_value = 12
+                peer = connect.return_value.__enter__.return_value
+                peer.sendall.side_effect = lambda data: sent.append(json.loads(data))
+
+                def reply(_size):
+                    command = sent[-1]
+                    if command["type"] == "find_device_session":
+                        clock.time.return_value += delay
+                        clock.monotonic.return_value += delay
+                    return json.dumps({"id": command["id"], "status": "success", "result": {
+                        "protocol_version": 1, "bridge_session_id": "one",
+                    }}).encode() + b"\n"
+
+                peer.recv.side_effect = reply
+                if delay == 2:
+                    server._dispatch(request)
+                    self.assertEqual([item["deadline_ms"] for item in sent], [113000, 115000, 115000])
+                    self.assertEqual(sent[-1]["type"], "create_box")
+                else:
+                    with self.assertRaises(LiveMCPError) as raised:
+                        server._dispatch(request)
+                    self.assertEqual(raised.exception.code, "max/request-expired")
+                    self.assertFalse(raised.exception.details["may_have_completed"])
+                    self.assertEqual([item["type"] for item in sent],
+                                     ["get_max_bridge_info", "find_device_session"])
 
     def test_stop_releases_waiters_before_join_and_drops_late_work(self):
         for deferred in (False, True):

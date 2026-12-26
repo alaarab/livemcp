@@ -19,7 +19,7 @@ BRIDGE_RUNTIME_FILENAME = "device_bridge.js"
 BRIDGE_SERVER_FILENAME = "device_server.js"
 BRIDGE_SCHEMA_FILENAME = "schema.json"
 DEFAULT_BRIDGE_PORT = 9881
-_WSL_DRIVES = (Path("/mnt/d"), Path("/mnt/c"))
+_WSL_DRIVES = tuple(Path("/mnt") / drive for drive in "abcdefghijklmnopqrstuvwxyz")
 DEBUG_OUTPUT_DIRNAME = "_Debug"
 APPVERSION = {
     "major": 8,
@@ -65,17 +65,17 @@ def get_user_library_root() -> Path:
             return legacy
         return documents
     if system == "Linux" and _is_wsl():
+        matches = set()
         for drive in _WSL_DRIVES:
-            candidate = drive / "Music" / library
-            if candidate.is_dir():
-                return candidate
-        matches = [
-            path for drive in _WSL_DRIVES
-            for path in (drive / "Users").glob("*/Documents/Ableton/User Library")
-            if path.is_dir()
-        ]
+            if not drive.is_dir():
+                continue
+            candidates = [drive / "Music" / library]
+            users = drive / "Users"
+            candidates.extend(users.glob("*/Documents/Ableton/User Library"))
+            candidates.extend(users.glob("*/OneDrive*/Documents/Ableton/User Library"))
+            matches.update(path for path in candidates if path.is_dir())
         if len(matches) == 1:
-            return matches[0]
+            return matches.pop()
         raise RuntimeError("Set LIVEMCP_USER_LIBRARY to your Windows User Library path.")
     return Path.home() / "Music" / library
 

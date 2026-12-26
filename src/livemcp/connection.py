@@ -44,8 +44,14 @@ _RETRYABLE_READS = frozenset("""
 
 # Earlier remotes can erase notes before validation, write the wrong envelope
 # step, or toggle an existing locator instead of preserving or targeting it.
-_REQUIRES_PROTOCOL_3 = {
+_REQUIRES_PROTOCOL_4 = {
     "replace_all_notes", "insert_clip_envelope_step", "create_locator", "delete_locator",
+}
+
+_MAX_EDITS = {
+    "open_selected_device_in_max", "set_box_attrs", "create_box", "create_patchline",
+    "delete_box", "delete_patchline", "set_presentation_rect", "toggle_presentation_mode",
+    "save_max_device",
 }
 
 
@@ -78,11 +84,14 @@ class AbletonConnection:
             return self._request_id
 
     @staticmethod
-    def _build_payload(command_type: str, params: dict, request_id: int) -> bytes:
-        """Encode a framed command payload."""
-        return json.dumps({"id": request_id, "type": command_type, "params": params}).encode(
-            "utf-8"
-        )
+    def _build_payload(
+        command_type: str, params: dict, request_id: int, deadline: float | None = None
+    ) -> bytes:
+        """Share the remaining budget across processes using wall-clock milliseconds."""
+        request = {"id": request_id, "type": command_type, "params": params}
+        if deadline is not None:
+            request["deadline_ms"] = int((time.time() + _remaining(deadline)) * 1000)
+        return json.dumps(request).encode("utf-8")
 
     def _open_socket(self, deadline: float):
         """Create and connect a fresh TCP socket."""
@@ -164,7 +173,7 @@ class AbletonConnection:
         self._socket = self._open_socket(deadline)
         self._recv_buffer = b""
         request_id = self._next_request_id()
-        payload = self._build_payload("get_session_info", {}, request_id)
+        payload = self._build_payload("get_session_info", {}, request_id, deadline)
         response = self._send_payload_unlocked(payload, request_id, deadline)
         if response.get("status") == "error":
             raise error_from_payload(response.get("error") or response.get("message"))
@@ -173,7 +182,7 @@ class AbletonConnection:
     def _refresh_server_info(self, deadline: float) -> dict:
         """Fetch server capability info, falling back to legacy defaults."""
         request_id = self._next_request_id()
-        payload = self._build_payload("get_livemcp_info", {}, request_id)
+        payload = self._build_payload("get_livemcp_info", {}, request_id, deadline)
         response = self._send_payload_unlocked(payload, request_id, deadline)
         if response.get("status") == "error":
             error = error_from_payload(response.get("error") or response.get("message"))
@@ -226,7 +235,7 @@ class AbletonConnection:
         timeout = BOX_LIST_TIMEOUT if command_type == "list_patcher_boxes" else TIMEOUT
         deadline = time.monotonic() + timeout
         request_id = self._next_request_id()
-        payload = self._build_payload(command_type, params, request_id)
+        payload = self._build_payload(command_type, params, request_id, deadline)
 
         if not self._request_lock.acquire(timeout=_remaining(deadline)):
             raise TimeoutError(f"{command_type} timed out before dispatch")
@@ -241,9 +250,11 @@ class AbletonConnection:
                         self.connect(deadline)
 
                     version = (self._server_info or {}).get("protocol_version")
-                    if command_type in _REQUIRES_PROTOCOL_3 and (
-                        type(version) is not int or version < 3
-                    ):
+                    needs_v4 = command_type in _REQUIRES_PROTOCOL_4 or (
+                        command_type == "duplicate_clip" and params.get("overwrite") is not True
+                    )
+                    legacy = type(version) is not int or version < 4
+                    if needs_v4 and legacy:
                         raise RemoteCommandError(
                             f"{command_type} needs a newer remote script. "
                             "Run livemcp --install and restart Live.",
@@ -255,7 +266,22 @@ class AbletonConnection:
                         edit=None if command_type in _RETRYABLE_READS else command_type,
                     )
                     if response.get("status") == "error":
-                        raise error_from_payload(response.get("error") or response.get("message"))
+                        error = error_from_payload(response.get("error") or response.get("message"))
+                        # Older remotes report a lost Max edit reply as a plain timeout.
+                        if (
+                            legacy and command_type in _MAX_EDITS
+                            and isinstance(error, RemoteCommandError)
+                            and error.code == "max/bridge-timeout"
+                            and error.details.get("may_have_completed") is not False
+                        ):
+                            raise RemoteCommandError(
+                                f"{command_type} may have completed. Check the patcher before retrying.",
+                                code="max/outcome-unknown",
+                                details={
+                                    **error.details, "command": command_type, "may_have_completed": True,
+                                },
+                            ) from error
+                        raise error
                     return response.get("result", {})
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                     last_error = exc
@@ -290,14 +316,15 @@ def probe_command(command_type: str, params: dict, timeout: float = 2.0) -> dict
     quick answer about whether the Ableton-side socket is reachable.
     """
     request_id = 1
-    payload = AbletonConnection._build_payload(command_type, params, request_id)
+    deadline = time.monotonic() + timeout
+    payload = AbletonConnection._build_payload(command_type, params, request_id, deadline)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
+        sock.settimeout(_remaining(deadline))
         sock.connect((HOST, PORT))
+        sock.settimeout(_remaining(deadline))
         sock.sendall(payload + MESSAGE_TERMINATOR)
 
         buffer = b""
-        deadline = time.monotonic() + timeout
         while MESSAGE_TERMINATOR not in buffer:
             remaining = deadline - time.monotonic()
             if remaining <= 0:

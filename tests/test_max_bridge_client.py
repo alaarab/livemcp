@@ -43,7 +43,7 @@ class MaxBridgeClientTests(unittest.TestCase):
     def test_late_create_reply_is_uncertain_and_never_replayed(self):
         peer = _FakeSocket(b'{"id":1,"status":"success","result":{"box":{}}}\n')
         client = MaxBridgeClient()
-        client._open_socket = lambda: peer
+        client._open_socket = lambda _timeout: peer
         with (
             mock.patch("remote_script.LiveMCP.max_bridge.client.time.time", return_value=100),
             mock.patch.object(peer, "recv", side_effect=TimeoutError("late reply")),
@@ -61,7 +61,7 @@ class MaxBridgeClientTests(unittest.TestCase):
                          b'{"id":1,"status":"error","error":{"code":"max/bridge-timeout"}}\n'):
             peer = _FakeSocket(response)
             client = MaxBridgeClient()
-            client._open_socket = lambda: peer
+            client._open_socket = lambda _timeout: peer
             with self.subTest(response=response), self.assertRaises(LiveMCPError) as raised:
                 client.send_command("delete_box", {"box_id": "gain"})
             self.assertTrue(raised.exception.details["may_have_completed"])
@@ -73,7 +73,7 @@ class MaxBridgeClientTests(unittest.TestCase):
         ).encode("utf-8") + MESSAGE_TERMINATOR
         fake_socket = _FakeSocket(response)
         client = MaxBridgeClient()
-        client._open_socket = lambda: fake_socket
+        client._open_socket = lambda _timeout: fake_socket
 
         result = client.send_command("find_device_session", {})
 
@@ -87,7 +87,7 @@ class MaxBridgeClientTests(unittest.TestCase):
             {"status": "success", "result": {"bridge_session_id": "session-1"}}
         ).encode("utf-8") + MESSAGE_TERMINATOR
         client = MaxBridgeClient()
-        client._open_socket = lambda: _FakeSocket(response)
+        client._open_socket = lambda _timeout: _FakeSocket(response)
 
         with self.assertRaises(LiveMCPError) as raised:
             client.send_command("find_device_session", {})
@@ -101,7 +101,7 @@ class MaxBridgeClientTests(unittest.TestCase):
             {"id": 99, "status": "success", "result": {}}
         ).encode("utf-8") + MESSAGE_TERMINATOR
         client = MaxBridgeClient()
-        client._open_socket = lambda: _FakeSocket(response)
+        client._open_socket = lambda _timeout: _FakeSocket(response)
 
         with self.assertRaises(LiveMCPError) as raised:
             client.send_command("find_device_session", {})
@@ -144,7 +144,7 @@ class MaxBridgeClientTests(unittest.TestCase):
             }
         ).encode("utf-8") + MESSAGE_TERMINATOR
         client = MaxBridgeClient()
-        client._open_socket = lambda: _FakeSocket(response)
+        client._open_socket = lambda _timeout: _FakeSocket(response)
 
         with self.assertRaises(LiveMCPError) as raised:
             client.send_command("set_box_attrs", {})
@@ -162,7 +162,7 @@ class MaxBridgeClientTests(unittest.TestCase):
 
         peer = StalledSocket(None)
         client = MaxBridgeClient()
-        client._open_socket = lambda: peer
+        client._open_socket = lambda _timeout: peer
         surface = SimpleNamespace(_server=SimpleNamespace(get_max_bridge_info=client.get_info))
         info = get_livemcp_info(surface, {})
         self.assertEqual(info["transport"], "tcp-json-lines")
@@ -178,7 +178,7 @@ class MaxBridgeClientTests(unittest.TestCase):
             }
         ).encode("utf-8") + MESSAGE_TERMINATOR
         client = MaxBridgeClient()
-        client._open_socket = lambda: _FakeSocket(response)
+        client._open_socket = lambda _timeout: _FakeSocket(response)
 
         result = client.get_info()
 

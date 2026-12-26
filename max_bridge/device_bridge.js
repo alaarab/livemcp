@@ -44,6 +44,8 @@ var CAPABILITIES = {
 var bridgeIds = [];
 var boxesById = Object.create(null);
 var boxesByName = Object.create(null);
+var bridgeIdPrefix = "bridge_anon_" + Date.now().toString(36) + Math.random().toString(36).slice(2) + "_";
+var reservedNames = Object.create(null);
 var nextBridgeId = 1;
 
 function bang() {
@@ -597,7 +599,7 @@ function collectPatchlinesFromObject(entry, lines, seen) {
         }
         // A patch cord may expose another wrapper for its destination.
         target = storedBox(dst, boxesById) || boxesByName[safeBoxAttr(dst, "varname")];
-        toId = target ? reportedBoxId(target) : "bridge_anon_" + nextBridgeId++;
+        toId = target ? reportedBoxId(target) : newBridgeId();
         key = [
             fromId,
             toInt(connection.outlet),
@@ -756,6 +758,14 @@ function reportedBoxId(entry) {
     return entry.id;
 }
 
+function newBridgeId() {
+    var id = bridgeIdPrefix + nextBridgeId++;
+    while (reservedNames[id]) {
+        id = bridgeIdPrefix + nextBridgeId++;
+    }
+    return id;
+}
+
 function indexBoxName(entry) {
     var name = safeBoxAttr(entry.obj, "varname");
     if (entry.name === name) {
@@ -766,6 +776,19 @@ function indexBoxName(entry) {
     }
     entry.name = name;
     if (name) {
+        // Only names in this session's generated range can collide. The counter
+        // remembers retired IDs without retaining deleted boxes or their names.
+        if (typeof name === "string" && name.indexOf(bridgeIdPrefix) === 0) {
+            var suffix = name.slice(bridgeIdPrefix.length);
+            if (/^[1-9][0-9]*$/.test(suffix)) {
+                if (Number(suffix) >= nextBridgeId) {
+                    reservedNames[name] = true;
+                } else if (!reservedNames[name] && name !== entry.id) {
+                    boxesByName[name] = null;
+                    return;
+                }
+            }
+        }
         boxesByName[name] = boxesByName[name] === undefined ? entry : null;
     }
 }
@@ -784,7 +807,7 @@ function storedBox(obj, index) {
 function registerBox(obj, id) {
     var entry;
     if (!id) {
-        id = "bridge_anon_" + nextBridgeId++;
+        id = newBridgeId();
         try {
             obj._livemcpBridgeId = id;
         } catch (_err) {

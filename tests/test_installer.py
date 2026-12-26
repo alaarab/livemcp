@@ -76,6 +76,28 @@ class InstallerTests(unittest.TestCase):
             with mock.patch.dict(os.environ, LIVEMCP_USER_LIBRARY=str(library)):
                 self.assertEqual(max_bridge_device.get_user_library_root(), library)
 
+    def test_wsl_requires_override_across_music_and_profile_libraries(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.dict(os.environ, LIVEMCP_USER_LIBRARY=""),
+            mock.patch("platform.system", return_value="Linux"),
+            mock.patch.object(max_bridge_device, "_is_wsl", return_value=True),
+        ):
+            d, c, e = (Path(directory) / drive for drive in ("d", "c", "e"))
+            old = d / "Music/Ableton/User Library"
+            active = c / "Users/Sample/Documents/Ableton/User Library"
+            redirected = e / "Users/Sample/OneDrive/Documents/Ableton/User Library"
+            with mock.patch.object(max_bridge_device, "_WSL_DRIVES", (d, c, e)):
+                redirected.mkdir(parents=True)
+                self.assertEqual(max_bridge_device.get_user_library_root(), redirected)
+                active.mkdir(parents=True)
+                old.mkdir(parents=True)
+                with self.assertRaisesRegex(RuntimeError, "LIVEMCP_USER_LIBRARY"):
+                    installer.install_max_bridge()
+                self.assertFalse((old / "Presets").exists())
+                with mock.patch.dict(os.environ, LIVEMCP_USER_LIBRARY=str(active)):
+                    self.assertEqual(max_bridge_device.get_user_library_root(), active)
+
     @mock.patch("livemcp.installer.platform.system", return_value="Darwin")
     def test_find_all_ableton_discovers_and_sorts_available_apps(self, _platform_system):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -243,10 +265,10 @@ class InstallerTests(unittest.TestCase):
 
             self.assertTrue(Path(result["device_path"]).exists())
             self.assertTrue(result["device_path"].endswith(".amxd"))
-            self.assertIn("/Max Audio Effect/_Debug/", result["device_path"])
+            self.assertEqual(Path(result["device_path"]).parts[-3:-1], ("Max Audio Effect", "_Debug"))
             for asset_path in result["asset_paths"]:
                 self.assertTrue(Path(asset_path).exists())
-                self.assertIn("/Max Audio Effect/_Debug/", asset_path)
+                self.assertEqual(Path(asset_path).parts[-3:-1], ("Max Audio Effect", "_Debug"))
 
     def test_probe_reinstall_keeps_edits_and_explicit_replacement_backs_them_up(self):
         with tempfile.TemporaryDirectory() as directory:

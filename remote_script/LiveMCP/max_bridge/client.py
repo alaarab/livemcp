@@ -35,9 +35,9 @@ class MaxBridgeClient:
             self._request_id += 1
             return self._request_id
 
-    def _open_socket(self):
+    def _open_socket(self, timeout):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(min(self._timeout, INFO_TIMEOUT))
+        sock.settimeout(min(timeout, INFO_TIMEOUT))
         try:
             sock.connect((self._host, self._port))
         except OSError:
@@ -61,7 +61,7 @@ class MaxBridgeClient:
             return False
         return str(response_id) == str(expected_id)
 
-    def send_command(self, command_type, params=None):
+    def send_command(self, command_type, params=None, deadline=None):
         """Send a command to the Max bridge and return the decoded result."""
         if params is None:
             params = {}
@@ -69,7 +69,11 @@ class MaxBridgeClient:
         timeout = self._timeout
         if command_type == "get_max_bridge_info":
             timeout = min(timeout, INFO_TIMEOUT)
-        deadline = time.monotonic() + timeout
+        wall_time = time.time()
+        now = time.monotonic()
+        if deadline is not None:
+            timeout = min(timeout, deadline - now)
+        deadline = now + timeout
         request_id = self._next_request_id()
         # Max and Node share this host's wall clock, but not Python's monotonic clock.
         payload = json.dumps(
@@ -78,19 +82,24 @@ class MaxBridgeClient:
                 "protocol_version": BRIDGE_PROTOCOL_VERSION,
                 "type": command_type,
                 "params": params,
-                "deadline_ms": int((time.time() + timeout) * 1000),
+                "deadline_ms": int((wall_time + timeout) * 1000),
             }
         ).encode("utf-8") + MESSAGE_TERMINATOR
 
         def remaining():
             seconds = deadline - time.monotonic()
             if seconds <= 0:
+                if not dispatched:
+                    raise LiveMCPError(
+                        "max/request-expired", "Max request expired before dispatch.",
+                        {"command": command_type, "may_have_completed": False},
+                    )
                 raise socket.timeout("Max bridge request timed out")
             return seconds
 
         dispatched = False
         try:
-            with self._open_socket() as sock:
+            with self._open_socket(remaining()) as sock:
                 sock.settimeout(remaining())
                 dispatched = True
                 sock.sendall(payload)
@@ -170,10 +179,10 @@ class MaxBridgeClient:
             raise LiveMCPError("max/protocol-error", "Invalid Max bridge response status.")
         return response
 
-    def get_info(self):
+    def get_info(self, deadline=None):
         """Return bridge capability metadata or a structured unavailable payload."""
         try:
-            result = self.send_command("get_max_bridge_info", {})
+            result = self.send_command("get_max_bridge_info", {}, deadline=deadline)
             protocol_version = result.get("protocol_version")
             if protocol_version != BRIDGE_PROTOCOL_VERSION:
                 raise LiveMCPError(

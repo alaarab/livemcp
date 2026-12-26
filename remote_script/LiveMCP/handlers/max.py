@@ -9,9 +9,15 @@ FULL_BOX_LIST_THRESHOLD = 128
 class MaxRequest:
     """A worker's bridge access and plain selection data, with no Live objects."""
 
-    def __init__(self, server, selection):
+    def __init__(self, server, selection, deadline=None):
         self._server = server
         self.selection = selection
+        self.deadline = deadline
+
+    def send_command(self, command, params):
+        """Share the original budget without changing the shared bridge client."""
+        client = self._server.get_max_bridge_client()
+        return client.send_command(command, params, deadline=self.deadline)
 
 
 def _max_bridge_info(control_surface):
@@ -29,10 +35,14 @@ def _max_bridge_info(control_surface):
             "error_code": "max/bridge-unavailable",
             "error_message": "LiveMCP Max bridge is not initialized.",
         }
+    if isinstance(control_surface, MaxRequest) and control_surface.deadline is not None:
+        return server.get_max_bridge_info(control_surface.deadline)
     return server.get_max_bridge_info()
 
 
 def _max_bridge_client(control_surface):
+    if isinstance(control_surface, MaxRequest) and control_surface.deadline is not None:
+        return control_surface
     server = getattr(control_surface, "_server", None)
     if server is None:
         raise LiveMCPError("max/bridge-unavailable", "LiveMCP Max bridge is not initialized.")
