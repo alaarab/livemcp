@@ -9,14 +9,20 @@ FULL_BOX_LIST_THRESHOLD = 128
 class MaxRequest:
     """A worker's bridge access and plain selection data, with no Live objects."""
 
-    def __init__(self, server, selection, deadline=None):
+    def __init__(self, server, selection, deadline=None, stopped=None):
         self._server = server
         self.selection = selection
         self.deadline = deadline
+        self._stopped = stopped if stopped is not None else server._stopped
 
     def send_command(self, command, params):
-        """Share the original budget without changing the shared bridge client."""
+        """Share the request's time limit, and send nothing after a stop."""
         client = self._server.get_max_bridge_client()
+        # A previous lookup may have finished after this server stopped.
+        if self._stopped.is_set():
+            raise RuntimeError("LiveMCP server stopped")
+        if self.deadline is None:
+            return client.send_command(command, params)
         return client.send_command(command, params, deadline=self.deadline)
 
 
@@ -41,7 +47,7 @@ def _max_bridge_info(control_surface):
 
 
 def _max_bridge_client(control_surface):
-    if isinstance(control_surface, MaxRequest) and control_surface.deadline is not None:
+    if isinstance(control_surface, MaxRequest):
         return control_surface
     server = getattr(control_surface, "_server", None)
     if server is None:

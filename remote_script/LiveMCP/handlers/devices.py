@@ -90,7 +90,7 @@ def get_browser_tree(control_surface, params):
     """Get hierarchical browser tree. category_type: 'all', 'instruments', 'sounds', 'drums', 'audio_effects', 'midi_effects'."""
     browser = control_surface.application().browser
     category_type = params.get("category_type", "all")
-    return _get_browser_tree(browser, category_type)
+    return _get_browser_tree(browser, category_type, batch_size=256)
 
 
 def get_browser_items_at_path(control_surface, params):
