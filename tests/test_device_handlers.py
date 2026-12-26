@@ -207,11 +207,14 @@ class _SwapBrowser:
         self.hotswap_target = None
         self.user_library = _BrowserItem("User Library")
         self.loaded_with_target = []
+        self.decline_load = False
 
     def load_item(self, item):
         track = self.view.selected_track
         new = StrictDevice(item.name.replace(".amxd", ""), [FakeParameter("Device On", 1.0)])
         self.loaded_with_target.append(self.hotswap_target)
+        if self.decline_load:
+            return
         if self.honour_hotswap and self.hotswap_target is not None:
             track.devices[track.devices.index(self.hotswap_target)] = new
         elif self.at_end:
@@ -221,9 +224,17 @@ class _SwapBrowser:
 
 
 class _SwapSong(FakeSong):
+    reject_move = False
+    adjusted_index = None
+
     def move_device(self, device, track, index):
+        if self.reject_move:
+            raise RuntimeError("Move rejected")
+        if self.adjusted_index is not None:
+            index = self.adjusted_index
         track.devices.remove(device)
         track.devices.insert(index, device)
+        return index
 
 
 class _SwapSurface:
@@ -310,6 +321,59 @@ class BrowserUriTests(unittest.TestCase):
 
 
 class ReplaceDeviceTests(unittest.TestCase):
+    def test_qa_workflow_uses_replace_device_without_deleting_first(self):
+        workflow = Path(__file__).resolve().parents[1] / "docs" / "plugin-qa-workflow.md"
+        instructions = workflow.read_text(encoding="utf-8")
+        self.assertIn("replace_device(", instructions)
+        self.assertNotIn("delete_device(", instructions)
+
+    def test_declined_load_is_not_a_swap(self):
+        surface, track, browser = _swap_rig()
+        before = list(track.devices)
+        browser.decline_load = True
+        with self.assertRaises(ValueError):
+            device_handlers.replace_device(
+                surface, {"track_index": 0, "device_index": 1, "uri": "My Gain v2.amxd"})
+        self.assertEqual(track.devices, before)
+        self.assertIsNone(browser.hotswap_target)
+
+    def test_failed_or_redirected_move_preserves_original_chain(self):
+        for rejected in (True, False):
+            with self.subTest(rejected=rejected):
+                surface, track, browser = _swap_rig(honour_hotswap=False, at_end=True)
+                track.devices[1].parameters[0].value = 0.0
+                before = list(track.devices)
+                surface.song().reject_move = rejected
+                surface.song().adjusted_index = 0
+                with self.assertRaises(RuntimeError if rejected else ValueError):
+                    device_handlers.replace_device(
+                        surface, {"track_index": 0, "device_index": 1, "uri": "My Gain v2.amxd"})
+                self.assertEqual(track.devices, before)
+                self.assertEqual(track.devices[1].parameters[0].value, 0.0)
+                self.assertIsNone(browser.hotswap_target)
+
+    def test_swap_in_wrong_slot_is_not_reported_as_success(self):
+        surface, track, browser = _swap_rig()
+        original = track.devices[1]
+
+        def replace_elsewhere(item):
+            track.devices[0] = StrictDevice(item.name, [])
+
+        browser.load_item = replace_elsewhere
+        with self.assertRaises(ValueError):
+            device_handlers.replace_device(
+                surface, {"track_index": 0, "device_index": 1, "uri": "My Gain v2.amxd"})
+        self.assertIs(track.devices[1], original)
+
+    def test_same_named_new_instance_is_a_swap(self):
+        surface, track, _browser = _swap_rig()
+        old = track.devices[1]
+        old.name = "My Gain v2"
+        device_handlers.replace_device(
+            surface, {"track_index": 0, "device_index": 1, "uri": "My Gain v2.amxd"})
+        self.assertIsNot(track.devices[1], old)
+        self.assertEqual(track.devices[1].name, old.name)
+
     def test_hotswap_replaces_in_place_and_clears_the_target(self):
         surface, track, browser = _swap_rig()
         result = device_handlers.replace_device(

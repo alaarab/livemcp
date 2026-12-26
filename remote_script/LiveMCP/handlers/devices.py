@@ -729,9 +729,7 @@ def replace_device(control_surface, params):
     """Swap a track's device for a browser item, keeping its chain position.
 
     Uses the browser's hotswap target so Live replaces the device in place.
-    If Live adds the new device elsewhere in the chain instead (after the
-    selection or at the end), the old one is deleted and the new one moved
-    into its slot, so either way the new device ends up at ``device_index``.
+    If Live inserts a device, verify its position before removing the old one.
     Parameter values are not carried over: a Max device's parameters appear
     only once its patcher has loaded, after this call returns.
     """
@@ -756,14 +754,41 @@ def replace_device(control_surface, params):
     finally:
         browser.hotswap_target = None
 
-    in_place = len(track.devices) == len(before)
+    after = list(track.devices)
+    added = [d for d in after if d not in before]
+    if len(added) != 1:
+        raise ValueError("Expected one new device on the track, found {0}".format(len(added)))
+    new_device = added[0]
+    expected = before[:]
+    expected[device_index] = new_device
+    in_place = len(after) == len(before)
     if not in_place:
-        added = [d for d in track.devices if not any(d == b for b in before)]
-        if len(added) != 1:
-            raise ValueError("Expected one new device on the track, found {0}".format(len(added)))
-        track.delete_device(list(track.devices).index(device))
-        song.move_device(added[0], track, device_index)
-    new_device = track.devices[device_index]
+        new_index = after.index(new_device)
+        after.pop(new_index)
+        if after != before:
+            raise ValueError("Device chain changed during loading. Check the track.")
+        try:
+            # Either adjacent position works. Removing the original shifts
+            # a replacement on its right one slot to the left.
+            if new_index not in (device_index, device_index + 1):
+                song.move_device(new_device, track, device_index)
+            positioned = list(track.devices)
+            old_index = positioned.index(device)
+            positioned.pop(old_index)
+            if positioned != expected:
+                raise ValueError("Live could not place the replacement at the requested position")
+        except Exception:
+            # Only undo our insertion if the rest of the chain is intact.
+            current = list(track.devices)
+            if new_device in current:
+                index = current.index(new_device)
+                current.pop(index)
+                if current == before:
+                    track.delete_device(index)
+            raise
+        track.delete_device(old_index)
+    if list(track.devices) != expected:
+        raise ValueError("Could not verify device replacement. Check the track.")
     return {
         "track_index": track_index,
         "device_index": device_index,

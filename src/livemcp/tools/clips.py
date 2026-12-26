@@ -273,14 +273,16 @@ def duplicate_clip(
     clip_index: int,
     target_track_index: int,
     target_clip_index: int,
+    overwrite: bool = False,
 ) -> str:
-    """Duplicate a clip to another clip slot.
+    """Duplicate a clip to an empty slot or explicitly replace its contents.
 
     Args:
         track_index: Zero-based index of the source track.
         clip_index: Zero-based index of the source clip slot.
         target_track_index: Zero-based index of the destination track.
         target_clip_index: Zero-based index of the destination clip slot.
+        overwrite: Set to True to replace an existing destination clip.
     """
     result = get_connection().send_command(
         "duplicate_clip",
@@ -289,6 +291,7 @@ def duplicate_clip(
             "clip_index": clip_index,
             "target_track_index": target_track_index,
             "target_clip_index": target_clip_index,
+            "overwrite": overwrite,
         },
     )
     return json.dumps(result)
@@ -509,8 +512,8 @@ def insert_clip_envelope_step(
     param_index: int,
     time: float,
     value: float,
-    length: float = 0.25,
     curve: float = 0.0,
+    length: float = 0.25,
 ) -> str:
     """Insert an automation step into a clip's parameter envelope.
 
@@ -526,8 +529,8 @@ def insert_clip_envelope_step(
         param_index: Zero-based index of the parameter on the device.
         time: Time position in beats to insert the automation point.
         value: Automation value the step holds (parameter units).
+        curve: Kept for compatibility. Live ignores it for steps.
         length: Step length in beats (default 0.25).
-        curve: Curve shape (0.0 = linear, default 0.0).
     """
     result = get_connection().send_command(
         "insert_clip_envelope_step",
@@ -811,17 +814,18 @@ def set_clip_fades(
 
 
 def replace_all_notes(track_index: int, clip_index: int, notes: list) -> str:
-    """Atomically replace all MIDI notes in a clip.
+    """Replace all MIDI notes in a clip with the supplied list.
 
-    Removes every existing note then adds the provided notes in one operation.
-    Each note is a dict with pitch, start_time, duration, and optionally velocity,
-    mute, probability, velocity_deviation, release_velocity.
+    Notes kept at the same pitch and start time keep their expression.
+    Omitted notes are removed. Removed notes lose their expression, even
+    if recovery restores their other values. The last duplicate wins.
 
     Args:
         track_index: Zero-based index of the track.
         clip_index: Zero-based index of the clip slot.
-        notes: List of note dicts with pitch, start_time, duration, velocity,
-               and optional probability, velocity_deviation, release_velocity, mute.
+        notes: Complete list of notes with pitch, start_time and duration.
+               Optional fields are velocity, probability, velocity_deviation,
+               release_velocity and mute. An empty list clears the clip.
     """
     result = get_connection().send_command(
         "replace_all_notes",

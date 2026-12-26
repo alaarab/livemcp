@@ -350,13 +350,25 @@ def set_midi_recording_quantization(control_surface, params):
     return {"midi_recording_quantization": int(value)}
 
 
+_LAUNCH_SUBDIVISIONS = (
+    "None", "8 Bars", "4 Bars", "2 Bars", "1 Bar", "1/2", "1/2T",
+    "1/4", "1/4T", "1/8", "1/8T", "1/16", "1/16T", "1/32",
+)
+
+
 def set_clip_trigger_quantization(control_surface, params):
     """Set the clip trigger quantization value."""
     value = params.get("value")
     if value is None:
         raise ValueError("Missing required parameter: value")
-    control_surface.song().clip_trigger_quantization = int(value)
-    return {"clip_trigger_quantization": int(value)}
+    if isinstance(value, str) and value.isdecimal():
+        value = int(value)
+    if isinstance(value, bool) or value not in range(len(_LAUNCH_SUBDIVISIONS)):
+        raise ValueError("Launch quantization must be an integer from 0 to 13")
+    song = control_surface.song()
+    song.clip_trigger_quantization = int(value)
+    observed = int(song.clip_trigger_quantization)
+    return {"clip_trigger_quantization": observed, "subdivision": _LAUNCH_SUBDIVISIONS[observed]}
 
 
 def trigger_record(control_surface, params):
@@ -741,18 +753,11 @@ def create_locator(control_surface, params):
     playhead, then call create_locator in a separate command.
     """
     song = control_surface.song()
+    if song.is_cue_point_selected():
+        return {"created": False, "playhead_time": song.current_song_time}
     before_count = len(song.cue_points)
     song.set_or_delete_cue()
-    after_count = len(song.cue_points)
-    created = after_count > before_count
-
-    if not created:
-        # Toggle deleted an existing cue at this position; call again to re-create
-        song.set_or_delete_cue()
-        after_count = len(song.cue_points)
-        created = after_count > before_count
-
-    return {"created": created, "playhead_time": song.current_song_time}
+    return {"created": len(song.cue_points) > before_count, "playhead_time": song.current_song_time}
 
 
 def delete_locator(control_surface, params):
