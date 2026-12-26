@@ -10,6 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from remote_script.LiveMCP.browser import get_browser_tree
 from remote_script.LiveMCP.errors import LiveMCPError
 from remote_script.LiveMCP.server import LiveMCPServer
 
@@ -22,27 +23,44 @@ class FakeControlSurface:
         callback()
 
 
-class MainThreadSurface:
-    def __init__(self):
-        self.owner = threading.current_thread()
-        self.violations = []
-        self.messages = []
-        self.callbacks = []
-        device = SimpleNamespace(name="Probe", class_name="MaxDevice")
-        track = SimpleNamespace(name="Synth", devices=[device], view=SimpleNamespace(selected_device=device))
-        mixer = SimpleNamespace(volume=SimpleNamespace(value=1), panning=SimpleNamespace(value=0))
-        self.song = mock.Mock(return_value=SimpleNamespace(
-            tempo=120, signature_numerator=4, signature_denominator=4,
-            tracks=[track], return_tracks=[], master_track=SimpleNamespace(mixer_device=mixer),
-            view=SimpleNamespace(selected_track=track), is_playing=False,
-            loop=False, loop_start=0, loop_length=4,
-        ))
+class LiveObject:
+    def __init__(self, violations, **fields):
+        object.__setattr__(self, "owner", threading.current_thread())
+        object.__setattr__(self, "violations", violations)
+        vars(self).update(fields)
 
-    def __getattribute__(self, name):
+    def _check_thread(self, name):
         if threading.current_thread() is not object.__getattribute__(self, "owner"):
             object.__getattribute__(self, "violations").append(name)
             raise AssertionError("Off-thread Live access: " + name)
+
+    def __getattribute__(self, name):
+        LiveObject._check_thread(self, name)
         return object.__getattribute__(self, name)
+
+    def __setattr__(self, name, value):
+        LiveObject._check_thread(self, name)
+        object.__setattr__(self, name, value)
+
+
+class MainThreadSurface(LiveObject):
+    def __init__(self):
+        super().__init__([])
+        self.messages = []
+        self.callbacks = []
+
+        def live(**fields):
+            return LiveObject(self.violations, **fields)
+
+        device = live(name="Probe", class_name="MaxDevice")
+        track = live(name="Synth", devices=[device], view=live(selected_device=device))
+        mixer = live(volume=live(value=1), panning=live(value=0))
+        self.song = mock.Mock(return_value=live(
+            tempo=120, signature_numerator=4, signature_denominator=4,
+            tracks=[track], return_tracks=[], master_track=live(mixer_device=mixer),
+            view=live(selected_track=track), is_playing=False,
+            loop=False, loop_start=0, loop_length=4,
+        ))
 
     def log_message(self, message):
         self.messages.append(message)
@@ -105,6 +123,41 @@ class ServerProtocolTests(unittest.TestCase):
     def _join(self, thread):
         thread.join(timeout=2)
         self.assertFalse(thread.is_alive(), "Worker did not finish within two seconds")
+
+    def test_nested_live_reads_and_writes_require_owner_thread(self):
+        surface = MainThreadSurface()
+        song = surface.song()
+        view = song.view
+        device = view.selected_track.devices[0]
+        volume = song.master_track.mixer_device.volume
+        for operation in (
+            lambda: song.view.selected_track,
+            lambda: view.selected_track,
+            lambda: device.name,
+            lambda: volume.value,
+            lambda: setattr(song, "tempo", 140),
+        ):
+            _, result = self._worker(operation)
+            with self.assertRaisesRegex(AssertionError, "Off-thread Live access"):
+                result.result(timeout=1)
+        self.assertEqual(surface.violations, ["view", "selected_track", "name", "value", "tempo"])
+        self.assertEqual(song.tempo, 120)
+
+    def test_capabilities_need_no_live_tick(self):
+        surface = MainThreadSurface()
+        server = LiveMCPServer(surface)
+        server._running = True
+        self.addCleanup(server.stop)
+        probe = {"reachable": False, "error_code": "max/bridge-timeout"}
+        server._max_bridge.get_info = mock.Mock(return_value=probe)
+        _, result = self._worker(lambda: server._dispatch({"type": "get_livemcp_info"}))
+        info = result.result(timeout=1)
+        self.assertEqual(info["max_bridge"], probe)
+        self.assertEqual(info["transport"], "tcp-json-lines")
+        self.assertTrue(info["supports_request_ids"])
+        server._max_bridge.get_info.assert_called_once_with()
+        self.assertFalse(server._calls)
+        self.assertEqual(surface.violations, [])
 
     @mock.patch("remote_script.LiveMCP.server.PORT", 0)
     def test_socket_uses_main_thread_for_live_and_worker_for_max(self):
@@ -355,6 +408,124 @@ class ServerProtocolTests(unittest.TestCase):
             worker = self._worker(call)
             self.assertTrue(queued.wait(timeout=1), "Timed out waiting for queued call")
         return worker
+
+    def test_failed_logging_preserves_handler_error_and_next_request(self):
+        surface = MainThreadSurface()
+        server = LiveMCPServer(surface)
+        server._running = True
+        command = {"type": "set_tempo", "params": {"tempo": -1}}
+        _, failed = self._queue_call(server, lambda: server._dispatch(command))
+        response, = server._waiting
+        completed_at_log = []
+
+        def fail_log(message):
+            completed_at_log.append(response.done())
+            raise RuntimeError("logging failed")
+
+        surface.log_message = fail_log
+        server._drain()
+        with self.assertRaisesRegex(ValueError, "Tempo"):
+            failed.result(timeout=1)
+        self.assertEqual(completed_at_log, [True])
+        server.log("still running")
+        _, next_read = self._queue_call(server, lambda: server._dispatch({"type": "get_session_info"}))
+        server._drain()
+        self.assertEqual(next_read.result(timeout=1)["tempo"], 120)
+
+    def test_unexpected_queued_error_completes_future_and_keeps_draining(self):
+        server = LiveMCPServer(MainThreadSurface())
+        server._running = True
+        response = Future()
+        server._enqueue(mock.Mock(side_effect=ValueError("bad task")), response)
+        next_task = mock.Mock()
+        server._enqueue(next_task)
+        with mock.patch("remote_script.LiveMCP.server.time") as clock:
+            clock.monotonic.return_value = 0
+            server._drain()
+        with self.assertRaisesRegex(ValueError, "bad task"):
+            response.result(timeout=1)
+        next_task.assert_called_once_with()
+
+    def test_stop_during_max_session_lookup_blocks_later_edit(self):
+        server = LiveMCPServer(MainThreadSurface())
+        server._running = True
+        resolving = threading.Event()
+        release = threading.Event()
+        sent = []
+
+        def send(command, params):
+            sent.append(command)
+            if command == "find_device_session":
+                resolving.set()
+                self.assertTrue(release.wait(timeout=3), "Timed out waiting for shutdown")
+            return {"bridge_session_id": "session-1"}
+
+        server._max_bridge = SimpleNamespace(get_info=lambda: {"reachable": True}, send_command=send)
+        command = {"type": "create_box", "params": {"classname": "button", "left": 0, "top": 0}}
+        _, result = self._queue_call(server, lambda: server._dispatch(command))
+        try:
+            server._drain()
+            self.assertTrue(resolving.wait(timeout=1), "Timed out waiting for Max session lookup")
+            server.stop()
+        finally:
+            release.set()
+        with self.assertRaisesRegex(RuntimeError, "stopped"):
+            result.result(timeout=1)
+        self.assertEqual(sent, ["find_device_session"])
+
+    def test_browser_tree_yields_between_batches_and_stops_at_deadline(self):
+        for expire in (False, True):
+            with self.subTest(expire=expire), mock.patch("remote_script.LiveMCP.server.time") as clock:
+                clock.monotonic.return_value = 0
+                surface = MainThreadSurface()
+                server = LiveMCPServer(surface)
+                server._running = True
+                visits = []
+
+                def live(**fields):
+                    return LiveObject(surface.violations, **fields)
+
+                def children():
+                    for index in range(1000):
+                        visits.append(index)
+                        yield live(name=str(index), uri="sample/" + str(index), is_loadable=True)
+
+                root = live(name="Sounds", is_folder=True, children=children())
+                browser = live(sounds=root, drums=live(name="Drums"))
+                surface.application = lambda: live(browser=browser)
+                _, result = self._queue_call(server, lambda: server._dispatch({"type": "get_browser_tree"}))
+                server._drain()
+                self.assertGreater(len(visits), 0)
+                self.assertLessEqual(len(visits), 256)
+                self.assertFalse(result.done())
+                if expire:
+                    clock.monotonic.return_value = 30
+                    before = len(visits)
+                    surface.callbacks.pop(0)()
+                    self.assertIsInstance(result.exception(timeout=1), TimeoutError)
+                    self.assertEqual(len(visits), before)
+                    self.assertFalse(surface.callbacks)
+                    continue
+                for _ in range(100):
+                    if not surface.callbacks:
+                        break
+                    before = len(visits)
+                    surface.callbacks.pop(0)()
+                    self.assertLessEqual(len(visits) - before, 256)
+                else:
+                    self.fail("Browser traversal exceeded 100 ticks")
+                self.assertEqual(visits, list(range(1000)))
+                tree = result.result(timeout=1)
+                sounds, drums = tree["categories"]
+                self.assertEqual((sounds["name"], drums["name"]), ("Sounds", "Drums"))
+                self.assertEqual(sounds["children"], [
+                    {"name": str(i), "uri": "sample/" + str(i), "is_folder": False,
+                     "is_loadable": True, "children": []}
+                    for i in range(1000)
+                ])
+                root.children = children()
+                self.assertEqual(tree, get_browser_tree(browser))
+                self.assertEqual(surface.violations, [])
 
     def test_stop_releases_waiters_before_join_and_drops_late_work(self):
         for deferred in (False, True):

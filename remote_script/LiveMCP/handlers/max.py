@@ -9,9 +9,17 @@ FULL_BOX_LIST_THRESHOLD = 128
 class MaxRequest:
     """A worker's bridge access and plain selection data, with no Live objects."""
 
-    def __init__(self, server, selection):
+    def __init__(self, server, selection, stopped=None):
         self._server = server
         self.selection = selection
+        self._stopped = stopped if stopped is not None else server._stopped
+
+    def send_command(self, command, params):
+        # A previous lookup may have finished after this server stopped.
+        client = self._server.get_max_bridge_client()
+        if self._stopped.is_set():
+            raise RuntimeError("LiveMCP server stopped")
+        return client.send_command(command, params)
 
 
 def _max_bridge_info(control_surface):
@@ -33,6 +41,8 @@ def _max_bridge_info(control_surface):
 
 
 def _max_bridge_client(control_surface):
+    if isinstance(control_surface, MaxRequest):
+        return control_surface
     server = getattr(control_surface, "_server", None)
     if server is None:
         raise LiveMCPError("max/bridge-unavailable", "LiveMCP Max bridge is not initialized.")

@@ -7,7 +7,6 @@ import time
 import traceback
 from collections import deque
 from concurrent.futures import Future, TimeoutError
-from functools import partial
 
 from .errors import LiveMCPError
 from .handlers import MAX_READ, get_all_read_handlers, get_all_write_handlers
@@ -38,13 +37,18 @@ class LiveMCPServer:
         self._client_sockets = []
         self._client_lock = threading.Lock()
         self._running = False
+        self._stopped = threading.Event()
         self._read_handlers = get_all_read_handlers()
         self._write_handlers = get_all_write_handlers()
         self._max_bridge = MaxBridgeClient()
 
     def log(self, msg):
         if threading.current_thread() is self._main_thread:
-            self._cs.log_message("LiveMCP: " + str(msg))
+            try:
+                self._cs.log_message("LiveMCP: " + str(msg))
+            except Exception:
+                # Live stops the repeating timer if a callback raises.
+                pass
         else:
             self._enqueue(lambda: self.log(msg))
 
@@ -57,7 +61,7 @@ class LiveMCPServer:
                 return
             if response is not None:
                 self._waiting.add(response)
-            self._calls.append(task)
+            self._calls.append((task, response))
 
     def _drain(self):
         """Only the Live thread consumes the queue. Give it back after a short slice."""
@@ -65,8 +69,14 @@ class LiveMCPServer:
             return
         end = time.monotonic() + DRAIN_BUDGET
         while self._calls:
-            task = self._calls.popleft()
-            task()
+            task, response = self._calls.popleft()
+            try:
+                task()
+            except Exception as exc:
+                with self._call_lock:
+                    if response is not None and not response.done():
+                        response.set_exception(exc)
+                self.log("Queued task failed: " + traceback.format_exc())
             if time.monotonic() >= end:
                 break
 
@@ -86,6 +96,7 @@ class LiveMCPServer:
             self._timer.start()
 
     def _stop_drain(self):
+        self._stopped.set()
         with self._call_lock:
             self._running = False
             self._calls.clear()
@@ -106,6 +117,7 @@ class LiveMCPServer:
             self._server_socket.settimeout(1.0)
             self._server_socket.bind(("127.0.0.1", PORT))
             self._server_socket.listen(5)
+            self._stopped = threading.Event()
             self._running = True
             self._start_drain()
             self._server_thread = threading.Thread(target=self._accept_loop, daemon=True)
@@ -248,11 +260,12 @@ class LiveMCPServer:
         if cmd_type in self._read_handlers:
             handler = self._read_handlers[cmd_type]
             if cmd_type in MAX_READ:
+                stopped = self._stopped
                 selection = self._run_on_main_thread(snapshot_selection, {}, write=False)
-                return handler(MaxRequest(self, selection), params)
+                return handler(MaxRequest(self, selection, stopped), params)
             if cmd_type == "get_livemcp_info":
-                # Discovery also probes Max. Only the Live metadata belongs on the timer.
-                handler = partial(handler, max_bridge=self.get_max_bridge_info())
+                # The reply uses protocol constants and the probe, with no Live access.
+                return handler(None, params, max_bridge=self.get_max_bridge_info())
             return self._run_on_main_thread(handler, params, write=False)
 
         if cmd_type in self._write_handlers:
@@ -290,8 +303,8 @@ class LiveMCPServer:
                     return
                 response.set_result(result)
             except Exception as e:
-                self.log("Handler error: {0}\n{1}".format(e, traceback.format_exc()))
                 response.set_exception(e)
+                self.log("Handler error: " + traceback.format_exc())
 
         on_main = threading.current_thread() is self._main_thread
         if on_main:
@@ -322,6 +335,8 @@ class LiveMCPServer:
 
     def get_max_bridge_info(self):
         """Return local Max bridge capability metadata."""
+        if self._stopped.is_set():
+            raise RuntimeError("LiveMCP server stopped")
         return self._max_bridge.get_info()
 
     def get_max_bridge_client(self):
