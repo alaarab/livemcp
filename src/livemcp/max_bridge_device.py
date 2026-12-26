@@ -19,6 +19,7 @@ BRIDGE_RUNTIME_FILENAME = "device_bridge.js"
 BRIDGE_SERVER_FILENAME = "device_server.js"
 BRIDGE_SCHEMA_FILENAME = "schema.json"
 DEFAULT_BRIDGE_PORT = 9881
+_WSL_DRIVES = tuple(Path("/mnt") / drive for drive in "abcdefghijklmnopqrstuvwxyz")
 DEBUG_OUTPUT_DIRNAME = "_Debug"
 APPVERSION = {
     "major": 8,
@@ -37,6 +38,18 @@ def _is_wsl() -> bool:
         return False
 
 
+def _windows_documents() -> Path:
+    """Ask Windows for Documents, including redirected profiles."""
+    import ctypes
+
+    path = ctypes.create_unicode_buffer(260)
+    # CSIDL_PERSONAL (5) is the current user's Documents folder.
+    windows = getattr(ctypes, "windll", None)
+    if windows and windows.shell32.SHGetFolderPathW(None, 5, None, 0, path) == 0 and path.value:
+        return Path(path.value)
+    return Path.home() / "Documents"
+
+
 def get_user_library_root() -> Path:
     """Return the local Ableton User Library root."""
     env = os.environ.get("LIVEMCP_USER_LIBRARY")
@@ -44,16 +57,27 @@ def get_user_library_root() -> Path:
         return Path(env).expanduser()
 
     system = platform.system()
-    if system == "Darwin":
-        return Path.home() / "Music" / "Ableton" / "User Library"
+    library = Path("Ableton") / "User Library"
     if system == "Windows":
-        return Path.home() / "Music" / "Ableton" / "User Library"
-    if _is_wsl():
-        for drive in ("/mnt/d", "/mnt/c"):
-            candidate = Path(drive) / "Music" / "Ableton" / "User Library"
-            if candidate.is_dir():
-                return candidate
-    return Path.home() / "Music" / "Ableton" / "User Library"
+        documents = _windows_documents() / library
+        legacy = Path.home() / "Music" / library
+        if not documents.is_dir() and legacy.is_dir():
+            return legacy
+        return documents
+    if system == "Linux" and _is_wsl():
+        matches = set()
+        for drive in _WSL_DRIVES:
+            if not drive.is_dir():
+                continue
+            candidates = [drive / "Music" / library]
+            users = drive / "Users"
+            candidates.extend(users.glob("*/Documents/Ableton/User Library"))
+            candidates.extend(users.glob("*/OneDrive*/Documents/Ableton/User Library"))
+            matches.update(path for path in candidates if path.is_dir())
+        if len(matches) == 1:
+            return matches.pop()
+        raise RuntimeError("Set LIVEMCP_USER_LIBRARY to your Windows User Library path.")
+    return Path.home() / "Music" / library
 
 
 def get_probe_device_dir(root: Path | None = None) -> Path:

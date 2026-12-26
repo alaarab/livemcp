@@ -1,6 +1,7 @@
 """Browser navigation and 3-strategy item loading for LiveMCP."""
 
 import re
+from functools import partial
 
 # All known browser root categories
 BROWSER_ROOTS = {
@@ -199,8 +200,8 @@ def _search_name_recursive(item, target_name, target_no_ext, log, max_depth, dep
     return None
 
 
-def get_browser_tree(browser, category_type="all", max_depth=3):
-    """Get hierarchical browser tree with actual recursive children."""
+def get_browser_tree(browser, category_type="all", max_depth=3, batch_size=None):
+    """Build the tree, optionally returning a continuation after each batch."""
     categories = []
 
     if category_type == "all":
@@ -222,27 +223,43 @@ def get_browser_tree(browser, category_type="all", max_depth=3):
     else:
         cat_names = [category_type]
 
-    for name in cat_names:
-        if hasattr(browser, name):
-            root = getattr(browser, name)
-            categories.append(_build_tree_item(root, max_depth, 0))
+    def visit_categories():
+        for name in cat_names:
+            if hasattr(browser, name):
+                node = yield from _build_tree_item(getattr(browser, name), max_depth, 0)
+                categories.append(node)
 
-    return {"categories": categories}
+    items = visit_categories()
+    if batch_size is None:
+        for _ in items:
+            pass
+        return {"categories": categories}
+    return _tree_batch(items, categories, batch_size)
+
+
+def _tree_batch(items, categories, batch_size):
+    # The dispatcher checks the original deadline before each continuation.
+    for _ in range(batch_size):
+        if next(items, None) is None:
+            return {"categories": categories}
+    return partial(_tree_batch, items, categories, batch_size)
 
 
 def _build_tree_item(item, max_depth, depth):
-    """Build a tree node with recursive children up to max_depth."""
+    """Yield once per visited item and return its completed subtree."""
     node = {
         "name": item.name if hasattr(item, "name") else "",
         "uri": item.uri if hasattr(item, "uri") else "",
         "is_folder": item.is_folder if hasattr(item, "is_folder") else False,
         "is_loadable": item.is_loadable if hasattr(item, "is_loadable") else False,
     }
+    yield node
     children = []
     if depth < max_depth and hasattr(item, "children"):
         try:
             for child in item.children:
-                children.append(_build_tree_item(child, max_depth, depth + 1))
+                subtree = yield from _build_tree_item(child, max_depth, depth + 1)
+                children.append(subtree)
         except Exception:
             pass
     node["children"] = children
