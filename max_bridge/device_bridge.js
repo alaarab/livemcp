@@ -42,6 +42,8 @@ var CAPABILITIES = {
 };
 
 var bridgeIds = [];
+var boxesById = Object.create(null);
+var boxesByName = Object.create(null);
 var nextBridgeId = 1;
 
 function bang() {
@@ -93,7 +95,15 @@ function handleRequest(request) {
     var params = request.params || {};
     var requestId = request.id || null;
 
-    initializeBridge();
+    // Reconciliation can itself take time on a large patcher.
+    var deadline = request.deadline_ms === undefined ? Infinity : request.deadline_ms;
+    if (Date.now() < deadline) {
+        initializeBridge();
+    }
+    if (Date.now() >= deadline) {
+        return errorEnvelope(requestId, "max/request-expired", "Max request expired.",
+            { "may_have_completed": false });
+    }
 
     if (command === "find_device_session") {
         return okEnvelope(requestId, findDeviceSession(params));
@@ -233,7 +243,7 @@ function getCurrentPatcher(params) {
         "locked": safeBooleanPatcherAttr("bglocked"),
         "window_visible": safeWindowVisible(),
         "presentation_mode": mode === null ? safeBooleanPatcherAttr("openinpresentation") : mode,
-        "box_count": countBoxes(),
+        "box_count": bridgeIds.length,
         "patchline_count": listPatchlines().length,
         "capabilities": cloneObject(CAPABILITIES)
     };
@@ -251,20 +261,17 @@ function listNamedBoxesResult(params) {
     var session = findDeviceSession(params);
     return {
         "bridge_session_id": session.bridge_session_id,
-        "boxes": listNamedBoxes()
+        "boxes": listBoxes(true)
     };
 }
 
 function getBoxAttrs(params) {
     var session = findDeviceSession(params);
-    var boxId = requireString(params.box_id, "box_id");
-    var obj = resolveBox(boxId);
-    if (!obj) {
-        throw bridgeError("max/box-not-found", "Unknown box id.", { "box_id": boxId });
-    }
+    var entry = resolveRequiredBox(params.box_id);
+    var obj = entry.obj;
     return {
         "bridge_session_id": session.bridge_session_id,
-        "box_id": ensureBridgeId(obj),
+        "box_id": reportedBoxId(entry),
         "object_attrs": collectAttrs(obj, false),
         "box_attrs": collectAttrs(obj, true)
     };
@@ -313,17 +320,20 @@ function applyBoxAttrs(obj, objectAttrs, boxAttrs) {
 
 function setBoxAttrs(params) {
     var session = validateActiveSession(params);
-    var boxId = requireString(params.box_id, "box_id");
     var objectAttrs = params.object_attrs || {};
     var boxAttrs = params.box_attrs || {};
-    var obj = resolveRequiredBox(boxId);
+    var entry = resolveRequiredBox(params.box_id);
+    var obj = entry.obj;
 
     validateBoxAttrs(objectAttrs, boxAttrs);
     applyBoxAttrs(obj, objectAttrs, boxAttrs);
+    if (Object.prototype.hasOwnProperty.call(boxAttrs, "varname")) {
+        indexBoxName(entry);
+    }
     markDirty();
     return {
         "bridge_session_id": session.bridge_session_id,
-        "box_id": ensureBridgeId(obj),
+        "box_id": reportedBoxId(entry),
         "object_attrs": collectAttrs(obj, false),
         "box_attrs": collectAttrs(obj, true)
     };
@@ -375,7 +385,7 @@ function createBox(params) {
     markDirty();
     return {
         "bridge_session_id": session.bridge_session_id,
-        "box": boxSummary(obj)
+        "box": boxSummary(registerBox(obj, null))
     };
 }
 
@@ -388,9 +398,9 @@ function connectBoxes(params) {
     var hidden = !!params.hidden;
 
     if (hidden) {
-        this.patcher.hiddenconnect(fromBox, outlet, toBox, inlet);
+        this.patcher.hiddenconnect(fromBox.obj, outlet, toBox.obj, inlet);
     } else {
-        this.patcher.connect(fromBox, outlet, toBox, inlet);
+        this.patcher.connect(fromBox.obj, outlet, toBox.obj, inlet);
     }
 
     markDirty();
@@ -398,9 +408,9 @@ function connectBoxes(params) {
         "bridge_session_id": session.bridge_session_id,
         "created": true,
         "patchline": {
-            "from_box_id": ensureBridgeId(fromBox),
+            "from_box_id": reportedBoxId(fromBox),
             "outlet": outlet,
-            "to_box_id": ensureBridgeId(toBox),
+            "to_box_id": reportedBoxId(toBox),
             "inlet": inlet,
             "hidden": hidden
         }
@@ -414,15 +424,15 @@ function disconnectBoxes(params) {
     var outlet = requireInt(params.outlet, "outlet");
     var inlet = requireInt(params.inlet, "inlet");
 
-    this.patcher.disconnect(fromBox, outlet, toBox, inlet);
+    this.patcher.disconnect(fromBox.obj, outlet, toBox.obj, inlet);
     markDirty();
     return {
         "bridge_session_id": session.bridge_session_id,
         "deleted": true,
         "patchline": {
-            "from_box_id": ensureBridgeId(fromBox),
+            "from_box_id": reportedBoxId(fromBox),
             "outlet": outlet,
-            "to_box_id": ensureBridgeId(toBox),
+            "to_box_id": reportedBoxId(toBox),
             "inlet": inlet
         }
     };
@@ -430,12 +440,9 @@ function disconnectBoxes(params) {
 
 function deleteBox(params) {
     var session = validateActiveSession(params);
-    var boxId = requireString(params.box_id, "box_id");
-    var obj = resolveBox(boxId);
-    if (!obj) {
-        throw bridgeError("max/box-not-found", "Unknown box id.", { "box_id": boxId });
-    }
-    removeStoredBoxId(boxId, obj);
+    var entry = resolveRequiredBox(params.box_id);
+    var obj = entry.obj;
+    var boxId = reportedBoxId(entry);
     try {
         this.patcher.remove(obj);
     } catch (_err) {
@@ -449,6 +456,7 @@ function deleteBox(params) {
             );
         }
     }
+    removeStoredBoxId(entry);
     markDirty();
     return {
         "bridge_session_id": session.bridge_session_id,
@@ -459,20 +467,16 @@ function deleteBox(params) {
 
 function setPresentationRect(params) {
     var session = validateActiveSession(params);
-    var boxId = requireString(params.box_id, "box_id");
+    var entry = resolveRequiredBox(params.box_id);
+    var obj = entry.obj;
     var presentationRect = params.presentation_rect;
-    var obj = resolveBox(boxId);
-
-    if (!obj) {
-        throw bridgeError("max/box-not-found", "Unknown box id.", { "box_id": boxId });
-    }
     validateAttrValue("presentation_rect", presentationRect);
     obj.setboxattr("presentation", 1);
     obj.setboxattr("presentation_rect", presentationRect);
     markDirty();
     return {
         "bridge_session_id": session.bridge_session_id,
-        "box_id": boxId,
+        "box_id": reportedBoxId(entry),
         "presentation_rect": normalizeValue(presentationRect)
     };
 }
@@ -536,38 +540,13 @@ function saveDevice(params) {
     };
 }
 
-// The listing preflight must not enumerate all attributes before it can
-// decide whether to request only named boxes.
-function countBoxes() {
-    var count = 0;
-    var obj = this.patcher.firstobject;
-    while (obj) {
-        count += 1;
-        obj = obj.nextobject;
-    }
-    return count;
-}
-
-function listBoxes() {
+function listBoxes(namedOnly) {
     var boxes = [];
-    var obj = this.patcher.firstobject;
-    while (obj) {
-        boxes.push(boxSummary(obj));
-        obj = obj.nextobject;
-    }
-    return boxes;
-}
-
-function listNamedBoxes() {
-    var boxes = [];
-    var obj = this.patcher.firstobject;
-    var varname;
-    while (obj) {
-        varname = safeBoxAttr(obj, "varname");
-        if (varname) {
-            boxes.push(boxSummary(obj));
+    var i;
+    for (i = 0; i < bridgeIds.length; i++) {
+        if (!namedOnly || bridgeIds[i].name) {
+            boxes.push(boxSummary(bridgeIds[i]));
         }
-        obj = obj.nextobject;
     }
     return boxes;
 }
@@ -575,19 +554,19 @@ function listNamedBoxes() {
 function listPatchlines() {
     var lines = [];
     var seen = {};
-    var obj = this.patcher.firstobject;
-    while (obj) {
-        collectPatchlinesFromObject(obj, lines, seen);
-        obj = obj.nextobject;
+    var i;
+    for (i = 0; i < bridgeIds.length; i++) {
+        collectPatchlinesFromObject(bridgeIds[i], lines, seen);
     }
     return lines;
 }
 
-function boxSummary(obj) {
+function boxSummary(entry) {
+    var obj = entry.obj;
     return {
-        "box_id": ensureBridgeId(obj),
+        "box_id": reportedBoxId(entry),
         "maxclass": safeValue(obj.maxclass),
-        "varname": safeBoxAttr(obj, "varname"),
+        "varname": entry.name,
         "boxtext": readBoxText(obj),
         "rect": readRect(obj, "patching_rect"),
         "presentation_rect": readRect(obj, "presentation_rect"),
@@ -596,14 +575,17 @@ function boxSummary(obj) {
     };
 }
 
-function collectPatchlinesFromObject(obj, lines, seen) {
+function collectPatchlinesFromObject(entry, lines, seen) {
+    var fromId = reportedBoxId(entry);
+    var toId;
+    var target;
     var outputs;
     var i;
     var connection;
     var dst;
     var key;
     try {
-        outputs = obj.patchcords.outputs || [];
+        outputs = entry.obj.patchcords.outputs || [];
     } catch (_err) {
         outputs = [];
     }
@@ -613,10 +595,13 @@ function collectPatchlinesFromObject(obj, lines, seen) {
         if (!dst) {
             continue;
         }
+        // A patch cord may expose another wrapper for its destination.
+        target = storedBox(dst, boxesById) || boxesByName[safeBoxAttr(dst, "varname")];
+        toId = target ? reportedBoxId(target) : "bridge_anon_" + nextBridgeId++;
         key = [
-            ensureBridgeId(obj),
+            fromId,
             toInt(connection.outlet),
-            ensureBridgeId(dst),
+            toId,
             toInt(connection.inlet)
         ].join(":");
         if (seen[key]) {
@@ -624,9 +609,9 @@ function collectPatchlinesFromObject(obj, lines, seen) {
         }
         seen[key] = true;
         lines.push({
-            "from_box_id": ensureBridgeId(obj),
+            "from_box_id": fromId,
             "outlet": toInt(connection.outlet),
-            "to_box_id": ensureBridgeId(dst),
+            "to_box_id": toId,
             "inlet": toInt(connection.inlet)
         });
     }
@@ -756,83 +741,102 @@ function fingerprintsMatch(left, right) {
 
 function resolveRequiredBox(boxId) {
     var value = requireString(boxId, "box_id");
-    var obj = resolveBox(value);
-    if (!obj) {
+    var entry = resolveBoxEntry(value);
+    if (!entry) {
         throw bridgeError("max/box-not-found", "Unknown box id.", { "box_id": value });
     }
-    return obj;
+    return entry;
 }
 
-function ensureBridgeId(obj) {
-    var existing = findStoredIdForObject(obj);
-    var varname = safeBoxAttr(obj, "varname");
-    if (varname) {
-        updateStoredBoxId(obj, existing, varname);
-        return varname;
+function reportedBoxId(entry) {
+    var name = entry.name;
+    if (name && boxesByName[name] === entry && (!boxesById[name] || boxesById[name] === entry)) {
+        return name;
     }
-    if (existing) {
-        return existing;
+    return entry.id;
+}
+
+function indexBoxName(entry) {
+    var name = safeBoxAttr(entry.obj, "varname");
+    if (entry.name === name) {
+        return;
     }
-    existing = "bridge_anon_" + nextBridgeId;
-    nextBridgeId += 1;
-    bridgeIds.push({ "id": existing, "obj": obj });
-    return existing;
+    if (entry.name && boxesByName[entry.name] === entry) {
+        delete boxesByName[entry.name];
+    }
+    entry.name = name;
+    if (name) {
+        boxesByName[name] = boxesByName[name] === undefined ? entry : null;
+    }
+}
+
+// Wrapper identity is only a hint for carrying private IDs across requests.
+function storedBox(obj, index) {
+    var entry;
+    try {
+        entry = index[obj._livemcpBridgeId];
+    } catch (_err) {
+        return null;
+    }
+    return entry && entry.obj === obj ? entry : null;
+}
+
+function registerBox(obj, id) {
+    var entry;
+    if (!id) {
+        id = "bridge_anon_" + nextBridgeId++;
+        try {
+            obj._livemcpBridgeId = id;
+        } catch (_err) {
+            // The request's index also works with read-only wrappers.
+        }
+    }
+    entry = { "id": id, "obj": obj, "index": bridgeIds.length };
+    bridgeIds.push(entry);
+    boxesById[id] = entry;
+    indexBoxName(entry);
+    return entry;
 }
 
 function refreshBridgeIds() {
+    var previous = boxesById;
     var obj = this.patcher.firstobject;
+    var entry;
+    bridgeIds = [];
+    boxesById = Object.create(null);
+    boxesByName = Object.create(null);
     while (obj) {
-        ensureBridgeId(obj);
+        entry = storedBox(obj, previous);
+        registerBox(obj, entry ? entry.id : null);
         obj = obj.nextobject;
     }
 }
 
+function resolveBoxEntry(boxId) {
+    var entry = boxesById[boxId];
+    var alias = boxesByName[boxId];
+    if (alias === null || (entry && alias && entry !== alias)) {
+        throw bridgeError("max/ambiguous-box", "Ambiguous box name. Rename the box in Max.",
+            { "box_id": boxId });
+    }
+    return entry || alias || null;
+}
+
 function resolveBox(boxId) {
-    var i;
-    refreshBridgeIds();
-    for (i = 0; i < bridgeIds.length; i++) {
-        if (bridgeIds[i].id === boxId) {
-            return bridgeIds[i].obj;
-        }
-    }
-    return null;
+    var entry = resolveBoxEntry(boxId);
+    return entry ? entry.obj : null;
 }
 
-function findStoredIdForObject(obj) {
-    var i;
-    for (i = 0; i < bridgeIds.length; i++) {
-        if (bridgeIds[i].obj === obj) {
-            return bridgeIds[i].id;
-        }
+function removeStoredBoxId(entry) {
+    var last = bridgeIds.pop();
+    if (last !== entry) {
+        last.index = entry.index;
+        bridgeIds[last.index] = last;
     }
-    return null;
-}
-
-function updateStoredBoxId(obj, oldId, newId) {
-    var i;
-    for (i = 0; i < bridgeIds.length; i++) {
-        if (bridgeIds[i].obj === obj || bridgeIds[i].id === oldId) {
-            bridgeIds[i].id = newId;
-            bridgeIds[i].obj = obj;
-            return;
-        }
+    delete boxesById[entry.id];
+    if (entry.name && boxesByName[entry.name] === entry) {
+        delete boxesByName[entry.name];
     }
-    bridgeIds.push({ "id": newId, "obj": obj });
-}
-
-function removeStoredBoxId(boxId, obj) {
-    var filtered = [];
-    var i;
-    for (i = 0; i < bridgeIds.length; i++) {
-        if (bridgeIds[i].id === boxId) {
-            continue;
-        }
-        if (obj && bridgeIds[i].obj === obj) {
-            continue;
-        }
-        filtered.push(bridgeIds[i]);
-    }
-    bridgeIds = filtered;
 }
 
 function setObjectAttr(obj, name, value) {

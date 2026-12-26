@@ -369,7 +369,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "mcp", extras = ["cli"], specifier = ">=2.3.0" }]
+requires-dist = [{ name = "mcp", extras = ["cli"], specifier = ">=2.3.0,<3" }]
 
 [package.metadata.requires-dev]
 dev = [

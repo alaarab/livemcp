@@ -370,7 +370,7 @@ def force_kill(pid: int) -> None:
 def launch_ableton(app_name: str | None = None) -> str:
     """Launch the detected Ableton app."""
     app_name = app_name or find_ableton_app()
-    subprocess.run(["open", "-a", app_name], check=True)
+    subprocess.run(["open", "-a", app_name], check=True, timeout=15)
     return app_name
 
 
@@ -424,6 +424,23 @@ def quit_ableton(force: bool = False, app_name: str | None = None) -> None:
     )
 
 
+def _verify_listener(app_name: str, port: int, timeout: float) -> None:
+    """Match the IPv4 listener to the exact app executable, including its version."""
+    pid = _live_pid(app_name)
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-a", f"-i4TCP:{port}", "-sTCP:LISTEN", "-Fp"],
+            capture_output=True, text=True, timeout=timeout, check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"Could not verify the LiveMCP listener on port {port}.") from exc
+    owners = {line[1:] for line in result.stdout.splitlines() if line.startswith("p")}
+    if pid is None or owners != {str(pid)}:
+        raise RuntimeError(
+            f"Port {port} is not owned by {app_name}. Quit other Live instances and retry."
+        )
+
+
 def wait_for_livemcp_socket(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
@@ -432,7 +449,7 @@ def wait_for_livemcp_socket(
     dialog_button_names: list[str] | None = None,
     app_name: str | None = None,
 ) -> bool:
-    """Wait for a LiveMCP capability reply, even if another listener has the port."""
+    """Wait for a LiveMCP reply and verify the selected app owns the listener."""
     deadline = time.time() + timeout
     last_dialog_error = ""
 
@@ -442,6 +459,7 @@ def wait_for_livemcp_socket(
             if pid is not None or app_name is None:
                 _, last_dialog_error = _click_dialog_button(dialog_button_names, pid)
 
+        ready = False
         try:
             remaining = deadline - time.time()
             if remaining <= 0:
@@ -452,7 +470,7 @@ def wait_for_livemcp_socket(
                 )
                 version = info.get("protocol_version")
                 if info.get("transport") == "tcp-json-lines" and type(version) is int and version > 0:
-                    return True
+                    ready = True
             except RuntimeError as exc:
                 # Version 1 predates capability negotiation.
                 remaining = deadline - time.time()
@@ -461,9 +479,16 @@ def wait_for_livemcp_socket(
                         "get_session_info", {}, timeout=min(2.0, remaining), host=host, port=port
                     )
                     if {"tempo", "track_count", "is_playing"} <= session.keys():
-                        return True
+                        ready = True
         except (OSError, RuntimeError, ValueError):
             pass
+        if ready:
+            if app_name is not None:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                _verify_listener(app_name, port, min(3.0, remaining))
+            return True
         time.sleep(min(poll_interval, max(0, deadline - time.time())))
 
     _raise_for_accessibility_error(last_dialog_error)

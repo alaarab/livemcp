@@ -24,7 +24,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
 ]
 dependencies = [
-    "mcp[cli]>=2.3.0",
+    "mcp[cli]>=2.3.0,<3",
 ]
 
 [project.scripts]
