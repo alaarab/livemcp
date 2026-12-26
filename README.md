@@ -490,9 +490,9 @@ rather than falling back to GUI scripting.
 │              Ableton Remote Script                       │
 │         remote_script/LiveMCP/ (Python 3.11)             │
 │                                                          │
-│   Live/browser commands: read + main-thread write split  │
-│   Max bridge commands: socket-thread proxying            │
-│   browser loading + Live API access                      │
+│   Live reads and writes queue on the main thread        │
+│   Max selection snapshots use the same queue            │
+│   Max bridge I/O runs on socket workers                 │
 └────────────────────────┬────────────────────────────────┘
                          │ TCP Socket (localhost:9881) for Max bridge
 ┌────────────────────────▼────────────────────────────────┐
@@ -506,10 +506,10 @@ rather than falling back to GUI scripting.
 └─────────────────────────────────────────────────────────┘
 ```
 
-Three design choices matter most:
+Four design choices matter most.
 
-- **Thread safety** — MCP 2 runs synchronous tools and resources on worker threads. A request lock serializes access to the shared Ableton socket. Inside Ableton, reads happen on the socket thread and writes are scheduled onto the main thread.
-- **Max bridge dispatch** — Max bridge commands stay on the socket thread because the actual patcher mutations happen inside the Max runtime; bouncing those calls through Ableton's main thread deadlocks editor/mutation requests.
+- **Thread safety** — MCP 2 runs synchronous tools and resources on worker threads. A request lock serializes access to the shared Ableton socket. The remote script queues Live reads and writes for Live's main thread. Large browser trees are read in batches across ticks.
+- **Max bridge dispatch** — The main thread takes selection snapshots. The socket workers use those snapshots for Max bridge I/O so Live can keep responding while Max opens an editor or edits a patcher.
 - **Single-source registration** — tool modules and handler registries fail fast on duplicate names instead of silently shadowing commands.
 - **Controller-first state model** — tools handle actions, and resources expose the current state a client usually wants to inspect before acting.
 

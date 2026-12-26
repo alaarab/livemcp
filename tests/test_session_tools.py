@@ -39,14 +39,14 @@ class SessionToolTests(unittest.TestCase):
             "install_mode": "copy",
         }
         probe_command.return_value = {
-            "protocol_version": 3,
+            "protocol_version": 4,
             "supports_request_ids": True,
             "transport": "tcp-json-lines",
             "namespaces": ["live", "docs", "max"],
             "max_bridge": {"reachable": True, "capabilities": {"patcher_read": True}},
         }
         get_connection.return_value.get_server_info.return_value = {
-            "protocol_version": 3,
+            "protocol_version": 4,
             "supports_request_ids": True,
             "transport": "tcp-json-lines",
             "namespaces": ["live", "docs", "max"],
@@ -57,7 +57,8 @@ class SessionToolTests(unittest.TestCase):
         result = session.get_livemcp_status()
 
         self.assertTrue(result["remote_reachable"])
-        self.assertEqual(result["remote_info"]["protocol_version"], 3)
+        self.assertEqual(result["remote_info"]["protocol_version"], 4)
+        self.assertEqual(result["client_protocol_version"], 4)
         self.assertEqual(result["max_bridge"]["reachable"], True)
         self.assertEqual(result["warnings"], [])
 

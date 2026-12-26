@@ -19,11 +19,19 @@ class PackagingTests(unittest.TestCase):
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
+                timeout=120,
             )
             wheel_path = next(Path(temp_dir).glob("livemcp-*.whl"))
 
             with zipfile.ZipFile(wheel_path) as wheel:
                 wheel_files = set(wheel.namelist())
+                metadata_path = next(name for name in wheel_files if name.endswith(".dist-info/METADATA"))
+                requirement = next(
+                    line for line in wheel.read(metadata_path).decode().splitlines()
+                    if line.startswith("Requires-Dist: mcp[cli]")
+                )
+                self.assertIn("<3", requirement)
+                self.assertIn(">=2.3.0", requirement)
 
             self.assertIn("livemcp/remote_script/__init__.py", wheel_files)
             self.assertIn("livemcp/remote_script/server.py", wheel_files)
