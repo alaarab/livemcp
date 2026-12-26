@@ -1,6 +1,7 @@
 """Mixer tools: volume, pan, mute, solo, arm, sends."""
 
 import json
+from typing import Literal
 
 from ..connection import get_connection
 
@@ -133,13 +134,15 @@ def set_master_pan(pan: float) -> str:
     return json.dumps(result)
 
 
-def set_crossfade_assign(track_index: int, assignment: int) -> str:
+def set_crossfade_assign(track_index: int, assignment: int | Literal["A", "None", "B"]) -> str:
     """Set the crossfade assignment of a track.
 
     Args:
         track_index: Zero-based index of the track.
-        assignment: 0 = no crossfade assignment, 1 = assign to A, 2 = assign to B.
+        assignment: 0=A, 1=None, 2=B. Accepts the number or name.
     """
+    if isinstance(assignment, str):
+        assignment = {"A": 0, "None": 1, "B": 2}.get(assignment, assignment)
     result = get_connection().send_command("set_crossfade_assign", {
         "track_index": track_index,
         "assignment": assignment,

@@ -1,3 +1,3 @@
 """Shared transport protocol metadata for the packaged MCP client."""
 
-TRANSPORT_PROTOCOL_VERSION = 3
+TRANSPORT_PROTOCOL_VERSION = 4

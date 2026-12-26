@@ -10,6 +10,26 @@ from livemcp import ableton
 
 
 class ReadySocketTests(unittest.TestCase):
+    def test_restart_rejects_another_live_instance_on_the_bridge_port(self):
+        app = "Ableton Live 12 Suite"
+        info = {"protocol_version": 3, "transport": "tcp-json-lines"}
+        with (
+            mock.patch.object(ableton, "find_ableton_app", return_value=app),
+            mock.patch.object(ableton, "is_process_running", return_value=False),
+            mock.patch.object(ableton, "_sync_install_if_needed"),
+            mock.patch.object(ableton, "clear_remote_script_pycache"),
+            mock.patch.object(ableton, "launch_ableton"),
+            mock.patch.object(ableton, "_click_dialog_button", return_value=(False, "")),
+            mock.patch.object(ableton, "_send_quick_command", return_value=info),
+            mock.patch.object(ableton, "_live_pid", return_value=12),
+            mock.patch.object(ableton.subprocess, "run") as listener,
+        ):
+            listener.return_value.stdout = "p11\n"
+            with self.assertRaisesRegex(RuntimeError, "9877"):
+                ableton.restart_ableton()
+            listener.return_value.stdout = "p12\n"
+            self.assertEqual(ableton.restart_ableton(), app)
+
     @mock.patch("livemcp.ableton.socket.socket")
     def test_tcp_listener_must_speak_livemcp(self, socket):
         sock = socket.return_value.__enter__.return_value

@@ -31,6 +31,11 @@ const BRIDGE_COMMANDS = {
 
 let server = null;
 const pending = new Map();
+let nextRuntimeId = 1;
+const READ_COMMANDS = new Set([
+  "get_max_bridge_info", "find_device_session", "get_current_patcher",
+  "list_boxes", "list_named_boxes", "get_box_attrs",
+]);
 
 function success(id, result) {
   return {
@@ -94,24 +99,30 @@ function validateRequest(payload) {
 
 async function forwardToRuntime(payload, socket) {
   const requestId = payload.id;
-  const pendingKey = String(requestId);
+  // A late reply must not acknowledge a reused ID on a new client connection.
+  const pendingKey = String(nextRuntimeId++);
+  const now = Date.now();
+  // Leave time for the named-box fallback.
+  const limit = now + (payload.type === "list_boxes" ? 4500 : 10000);
+  const deadline = payload.deadline_ms === undefined ? limit : Math.min(limit, payload.deadline_ms);
+  if (!Number.isFinite(deadline) || deadline <= now) {
+    sendJson(socket, failure(requestId, "max/request-expired", "Max request expired.",
+      { may_have_completed: false }));
+    return;
+  }
   const timeout = setTimeout(() => {
-    const pendingItem = pending.get(pendingKey);
-    if (!pendingItem) {
+    if (!pending.delete(pendingKey)) {
       return;
     }
-    sendJson(
-      pendingItem.socket,
-      failure(
-        pendingItem.requestId,
-        "max/bridge-timeout",
-        "Timed out waiting for Max bridge response.",
-        {}
-      )
-    );
-    pending.delete(pendingKey);
-  // Give the remote script time to request named boxes before its own deadline.
-  }, payload.type === "list_boxes" ? 4500 : 10000);
+    if (READ_COMMANDS.has(payload.type)) {
+      sendJson(socket, failure(requestId, "max/bridge-timeout",
+        "Timed out waiting for Max bridge response."));
+    } else {
+      sendJson(socket, failure(requestId, "max/outcome-unknown",
+        payload.type + " may have completed. Check the patcher before retrying.",
+        { command: payload.type, may_have_completed: true }));
+    }
+  }, deadline - now);
 
   pending.set(pendingKey, {
     socket,
@@ -119,11 +130,19 @@ async function forwardToRuntime(payload, socket) {
     requestId,
   });
 
-  maxApi.outlet("bridge_request_json", JSON.stringify({
-    id: requestId,
-    command: payload.type,
-    params: payload.params || {},
-  }));
+  try {
+    await maxApi.outlet("bridge_request_json", JSON.stringify({
+      id: pendingKey,
+      command: payload.type,
+      params: payload.params || {},
+      deadline_ms: deadline,
+    }));
+  } catch (err) {
+    clearTimeout(timeout);
+    if (pending.delete(pendingKey)) {
+      throw err;
+    }
+  }
 }
 
 async function handleSocketMessage(line, socket) {

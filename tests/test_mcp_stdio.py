@@ -71,7 +71,7 @@ class BridgeHandler(socketserver.StreamRequestHandler):
             if command == "get_session_info":
                 response["result"] = {"tempo": 123.0, "track_count": 4}
             elif command == "get_livemcp_info":
-                response["result"] = {"protocol_version": 3, "supports_request_ids": True}
+                response["result"] = {"protocol_version": 4, "supports_request_ids": True}
             elif command in {"get_available_main_views", "get_notes_extended", "replace_all_notes"}:
                 try:
                     with mock.patch.dict(sys.modules, {"Live.Clip": SimpleNamespace(MidiNoteSpecification=Note)}):

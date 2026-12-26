@@ -169,17 +169,19 @@ def set_master_pan(control_surface, params):
 
 
 def set_crossfade_assign(control_surface, params):
-    """Set the crossfade assignment of a track (0=None, 1=A, 2=B)."""
+    """Set the crossfade assignment of a track (0=A, 1=None, 2=B)."""
     song = control_surface.song()
     track_index, track = _get_track(song, params)
     assignment = params.get("assignment")
     if assignment is None:
         raise ValueError("Missing required parameter: assignment")
-    assignment = int(assignment)
-    if assignment not in (0, 1, 2):
-        raise ValueError("Assignment must be 0 (None), 1 (A), or 2 (B)")
-    track.mixer_device.crossfade_assign = assignment
-    return {"track_index": track_index, "crossfade_assign": assignment}
+    if isinstance(assignment, str) and assignment.isdecimal():
+        assignment = int(assignment)
+    if isinstance(assignment, bool) or assignment not in (0, 1, 2):
+        raise ValueError("Assignment must be 0=A, 1=None, 2=B")
+    mixer = track.mixer_device
+    mixer.crossfade_assign = int(assignment)
+    return {"track_index": track_index, "crossfade_assign": int(mixer.crossfade_assign)}
 
 
 def get_master_output_meter(control_surface, params):

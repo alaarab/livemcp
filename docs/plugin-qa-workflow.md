@@ -40,15 +40,16 @@ Two failure modes it catches immediately:
 A device already sitting on a track is whatever build was current when it was
 *inserted*. Rebuilding and re-freezing does **not** update an existing instance.
 
-Delete the instance and reload it by URI:
+Use `replace_device` with the exact URI. It resolves the item before loading
+and checks the replacement's chain position. Save any settings you need first.
 
 ```
-delete_device(track_index=N, device_index=0)
-load_instrument_or_effect(track_index=N,
+replace_device(track_index=N, device_index=0,
     uri="query:UserLibrary#Presets:Audio%20Effects:Max%20Audio%20Effect:<Name>.amxd")
 ```
 
-Loading by URI rather than by name avoids picking up a same-named device from
+If replacement fails, stop and inspect the chain before retrying.
+Loading by URI avoids picking up a same-named device from
 Factory Packs or `_Archive`. Note the URI is percent-encoded and the path
 segments are colon-separated.
 
@@ -133,7 +134,7 @@ and the selected-device highlight all change what is drawn.
 Procedure:
 
 1. `confirm_validation_target` → capture **before**
-2. Rebuild, re-freeze, delete the instance, reload by URI
+2. Rebuild, re-freeze, then call `replace_device` with the exact URI
 3. `confirm_validation_target` again (the reload moved the selection)
 4. Capture **after**
 

@@ -1,12 +1,194 @@
+import json
 import sys
 import unittest
+from enum import IntEnum
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from livemcp import server
-from livemcp.tools import session
+from livemcp.tools import mixer, session
+from remote_script.LiveMCP.handlers import arrangement
+from remote_script.LiveMCP.handlers import mixer as mixer_handlers
+from remote_script.LiveMCP.handlers import session as session_handlers
+
+
+class PlaybackTests(unittest.TestCase):
+    def setUp(self):
+        self.mixer = SimpleNamespace(crossfade_assign=1)
+        self.song = SimpleNamespace(tracks=[SimpleNamespace(mixer_device=self.mixer)],
+                                    back_to_arranger=True, clip_trigger_quantization=4)
+        self.surface = SimpleNamespace(song=lambda: self.song)
+
+    def test_create_locator_preserves_named_cue(self):
+        song = self.song
+        song.current_song_time = 8
+        song.cue_points = []
+        song.is_cue_point_selected = lambda: any(
+            cue.time == song.current_song_time for cue in song.cue_points)
+
+        def toggle():
+            if song.is_cue_point_selected():
+                song.cue_points.pop()
+            else:
+                song.cue_points.append(SimpleNamespace(time=song.current_song_time, name=""))
+
+        song.set_or_delete_cue = mock.Mock(side_effect=toggle)
+        self.assertTrue(session_handlers.create_locator(self.surface, {})["created"])
+        original = song.cue_points[0]
+        original.name = "Chorus"
+        for _ in range(2):
+            result = session_handlers.create_locator(self.surface, {})
+            self.assertEqual(result, {"created": False, "playhead_time": 8})
+            self.assertEqual(len(song.cue_points), 1)
+            self.assertIs(song.cue_points[0], original)
+            self.assertEqual((original.name, original.time), ("Chorus", 8))
+        song.set_or_delete_cue.assert_called_once_with()
+
+    def test_song_time_is_answered_after_live_moved_the_playhead(self):
+        song = self.song
+        song.current_song_time = 0
+        verify = session_handlers.set_song_time(self.surface, {"time": 12.5})
+        self.assertTrue(callable(verify))
+        song.current_song_time = 12
+        self.assertEqual(verify(), {"current_song_time": 12})
+
+    def test_song_time_and_locator_deletion_wait_for_a_busy_live(self):
+        cues = [SimpleNamespace(time=8)]
+        for name, params in (("set_song_time", {"time": 8}), ("delete_locator", {"index": 0})):
+            for late in (3, 100):
+                song = mock.Mock(is_playing=False, cue_points=list(cues))
+                song.set_or_delete_cue = song.cue_points.pop
+                reads = iter(range(1000))
+                type(song).current_song_time = mock.PropertyMock(
+                    side_effect=lambda *value, reads=reads, late=late: None if value else (8 if next(reads) > late else 0))
+                self.song = song
+                result = getattr(session_handlers, name)(self.surface, params)
+                while callable(result):
+                    result = result()
+                moved = late == 3
+                if name == "delete_locator":
+                    self.assertEqual((result["deleted"], len(song.cue_points)), (moved, 0 if moved else 1))
+                else:
+                    self.assertEqual(result, {"current_song_time": 8 if moved else 0})
+
+    def test_create_locator_reports_grid_position_between_existing_cues(self):
+        song = self.song
+        song.current_song_time = 12.7
+        song.cue_points = [SimpleNamespace(time=8), SimpleNamespace(time=16)]
+        song.is_cue_point_selected = lambda: False
+        song.set_or_delete_cue = lambda: song.cue_points.insert(1, SimpleNamespace(time=12))
+        result = session_handlers.create_locator(self.surface, {})
+        self.assertTrue(result["created"])
+        self.assertEqual(result["playhead_time"], 12.7)
+        self.assertEqual(result["locator_time"], 12)
+        self.assertIn("grid", session.create_locator.__doc__)
+
+    def test_back_to_arrangement_clears_session_override(self):
+        verify = arrangement.trigger_back_to_arrangement(self.surface, {})
+        self.assertFalse(self.song.back_to_arranger)
+        self.assertTrue(verify()["triggered"])
+
+    def test_back_to_arrangement_reads_only_after_live_applies_the_write(self):
+        self.song = mock.Mock()
+        override = mock.PropertyMock(return_value=True)
+        type(self.song).back_to_arranger = override
+        verify = arrangement.trigger_back_to_arrangement(self.surface, {})
+        override.assert_called_once_with(False)
+        override.return_value = False
+        self.assertTrue(verify()["triggered"])
+        self.assertEqual(override.call_args_list, [mock.call(False), mock.call()])
+
+    def test_back_to_arrangement_waits_for_a_busy_live(self):
+        self.song = mock.Mock()
+        type(self.song).back_to_arranger = mock.PropertyMock(side_effect=[None, True, True, False])
+        result = arrangement.trigger_back_to_arrangement(self.surface, {})
+        steps = 0
+        while callable(result):
+            result = result()
+            steps += 1
+        self.assertEqual((result, steps), ({"triggered": True}, 3))
+
+    @mock.patch.object(mixer, "get_connection")
+    def test_crossfade_routes_match_live(self, connection):
+        class Crossfade(IntEnum):
+            A = 0
+            NONE = 1
+            B = 2
+
+        send = connection.return_value.send_command
+        send.side_effect = lambda command, params: mixer_handlers.set_crossfade_assign(
+            self.surface, params)
+        for side in Crossfade:
+            name = side.name.title()
+            self.assertIn(f"{side.value}={name}", mixer.set_crossfade_assign.__doc__)
+            for choice in (side.value, name):
+                with self.subTest(choice=choice):
+                    self.mixer.crossfade_assign = -1
+                    result = json.loads(mixer.set_crossfade_assign(0, choice))
+                    send.assert_called_with("set_crossfade_assign",
+                                            {"track_index": 0, "assignment": side.value})
+                    self.assertEqual(self.mixer.crossfade_assign, side)
+                    self.assertEqual(result["crossfade_assign"], side)
+        for invalid in (-1, 3, 1.5, "C"):
+            with self.assertRaisesRegex(ValueError, "0=A, 1=None, 2=B"):
+                mixer_handlers.set_crossfade_assign(
+                    self.surface, {"track_index": 0, "assignment": invalid})
+            self.assertEqual(self.mixer.crossfade_assign, Crossfade.B)
+
+    def test_launch_subdivisions_match_song_quantization(self):
+        # Live.Song.Quantization uses these spellings, unlike Clip.LaunchQuantization.
+        class Quantization(IntEnum):
+            q_no_q = 0
+            q_8_bars = 1
+            q_4_bars = 2
+            q_2_bars = 3
+            q_bar = 4
+            q_half = 5
+            q_half_triplet = 6
+            q_quarter = 7
+            q_quarter_triplet = 8
+            q_eight = 9
+            q_eight_triplet = 10
+            q_sixtenth = 11
+            q_sixtenth_triplet = 12
+            q_thirtytwoth = 13
+
+        labels = ("None", "8 Bars", "4 Bars", "2 Bars", "1 Bar", "1/2", "1/2T",
+                  "1/4", "1/4T", "1/8", "1/8T", "1/16", "1/16T", "1/32")
+        for member in Quantization:
+            with self.subTest(member=member.name):
+                label = labels[member]
+                self.assertRegex(session.set_clip_trigger_quantization.__doc__,
+                                 rf"\b{member.value}={label}\b")
+                result = session_handlers.set_clip_trigger_quantization(
+                    self.surface, {"value": member.value})
+                self.assertEqual(self.song.clip_trigger_quantization, member)
+                self.assertEqual(result["clip_trigger_quantization"], member)
+                self.assertEqual(result["subdivision"], label)
+        for invalid in (-1, 14, 1.5, True):
+            with self.assertRaises(ValueError):
+                session_handlers.set_clip_trigger_quantization(self.surface, {"value": invalid})
+            self.assertEqual(self.song.clip_trigger_quantization, Quantization.q_thirtytwoth)
+
+    def test_ignored_playback_writes_report_observed_state(self):
+        self.song = mock.Mock(tracks=[SimpleNamespace(mixer_device=mock.Mock())])
+        type(self.song).back_to_arranger = mock.PropertyMock(return_value=True)
+        type(self.song).clip_trigger_quantization = mock.PropertyMock(return_value=9)
+        type(self.song.tracks[0].mixer_device).crossfade_assign = mock.PropertyMock(return_value=2)
+        result = arrangement.trigger_back_to_arrangement(self.surface, {})
+        while callable(result):
+            result = result()
+        self.assertFalse(result["triggered"])
+        result = session_handlers.set_clip_trigger_quantization(self.surface, {"value": 1})
+        self.assertEqual(result["clip_trigger_quantization"], 9)
+        self.assertEqual(result["subdivision"], "1/8")
+        result = mixer_handlers.set_crossfade_assign(
+            self.surface, {"track_index": 0, "assignment": 0})
+        self.assertEqual(result["crossfade_assign"], 2)
 
 
 class SessionToolTests(unittest.TestCase):
@@ -39,14 +221,14 @@ class SessionToolTests(unittest.TestCase):
             "install_mode": "copy",
         }
         probe_command.return_value = {
-            "protocol_version": 3,
+            "protocol_version": 4,
             "supports_request_ids": True,
             "transport": "tcp-json-lines",
             "namespaces": ["live", "docs", "max"],
             "max_bridge": {"reachable": True, "capabilities": {"patcher_read": True}},
         }
         get_connection.return_value.get_server_info.return_value = {
-            "protocol_version": 3,
+            "protocol_version": 4,
             "supports_request_ids": True,
             "transport": "tcp-json-lines",
             "namespaces": ["live", "docs", "max"],
@@ -57,7 +239,8 @@ class SessionToolTests(unittest.TestCase):
         result = session.get_livemcp_status()
 
         self.assertTrue(result["remote_reachable"])
-        self.assertEqual(result["remote_info"]["protocol_version"], 3)
+        self.assertEqual(result["remote_info"]["protocol_version"], 4)
+        self.assertEqual(result["client_protocol_version"], 4)
         self.assertEqual(result["max_bridge"]["reachable"], True)
         self.assertEqual(result["warnings"], [])
 
