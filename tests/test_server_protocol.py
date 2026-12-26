@@ -1,7 +1,9 @@
 import json
+import socket
 import sys
-import unittest
 import threading
+import unittest
+from concurrent.futures import Future, TimeoutError
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -18,6 +20,36 @@ class FakeControlSurface:
 
     def schedule_message(self, _delay, callback):
         callback()
+
+
+class MainThreadSurface:
+    def __init__(self):
+        self.owner = threading.current_thread()
+        self.violations = []
+        self.messages = []
+        self.callbacks = []
+        device = SimpleNamespace(name="Probe", class_name="MaxDevice")
+        track = SimpleNamespace(name="Synth", devices=[device], view=SimpleNamespace(selected_device=device))
+        mixer = SimpleNamespace(volume=SimpleNamespace(value=1), panning=SimpleNamespace(value=0))
+        self.song = mock.Mock(return_value=SimpleNamespace(
+            tempo=120, signature_numerator=4, signature_denominator=4,
+            tracks=[track], return_tracks=[], master_track=SimpleNamespace(mixer_device=mixer),
+            view=SimpleNamespace(selected_track=track), is_playing=False,
+            loop=False, loop_start=0, loop_length=4,
+        ))
+
+    def __getattribute__(self, name):
+        if threading.current_thread() is not object.__getattribute__(self, "owner"):
+            object.__getattribute__(self, "violations").append(name)
+            raise AssertionError("Off-thread Live access: " + name)
+        return object.__getattribute__(self, name)
+
+    def log_message(self, message):
+        self.messages.append(message)
+
+    def schedule_message(self, delay, callback):
+        assert delay == 1
+        self.callbacks.append(callback)
 
 
 class FakeClient:
@@ -56,6 +88,115 @@ class FakeThread:
 
 
 class ServerProtocolTests(unittest.TestCase):
+    def _worker(self, call):
+        result = Future()
+
+        def run():
+            try:
+                result.set_result(call())
+            except Exception as exc:
+                result.set_exception(exc)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(self._join, thread)
+        return thread, result
+
+    def _join(self, thread):
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive(), "Worker did not finish within two seconds")
+
+    @mock.patch("remote_script.LiveMCP.server.PORT", 0)
+    def test_socket_uses_main_thread_for_live_and_worker_for_max(self):
+        surface = MainThreadSurface()
+        server = surface._server = LiveMCPServer(surface)
+        owner = threading.current_thread()
+        network = []
+
+        def bridge(command="info", params=None):
+            self.assertIsNot(threading.current_thread(), owner)
+            network.append(command)
+            if command == "info":
+                return {"reachable": True}
+            self.assertEqual(params["device_fingerprint"]["live_path"], "live_set tracks 0 devices 0")
+            return {"bridge_session_id": "session-1"}
+
+        server._max_bridge = SimpleNamespace(get_info=bridge, send_command=bridge)
+        timer = mock.Mock()
+        with mock.patch.dict(sys.modules, {"Live": SimpleNamespace(Base=SimpleNamespace(Timer=timer))}):
+            server.start()
+        try:
+            timer.assert_called_once_with(server._drain, 10, repeat=True)
+            timer.return_value.start.assert_called_once_with()
+            tick = timer.call_args.args[0]
+            commands = [
+                {"type": "get_session_info"},
+                {"type": "get_livemcp_info"},
+                {"type": "set_tempo", "params": {"tempo": 130}},
+                {"type": "get_session_info"},
+                {"type": "set_tempo", "params": {"tempo": -1}},
+                {"type": "get_selected_max_device"},
+                {"type": "get_current_patcher"},
+            ]
+            with socket.create_connection(server._server_socket.getsockname(), timeout=2) as client:
+                client.sendall(b"bad json\n" + b"".join(json.dumps(c).encode() + b"\n" for c in commands))
+                client.settimeout(0.005)
+                data = b""
+                for _ in range(400):
+                    tick()
+                    try:
+                        data += client.recv(8192)
+                    except socket.timeout:
+                        continue
+                    if data.count(b"\n") == len(commands) + 1:
+                        break
+                else:
+                    self.fail("Timed out waiting for socket responses")
+                tick()
+            replies = [json.loads(line) for line in data.splitlines()]
+            self.assertEqual(replies[0]["error"], "Invalid JSON payload")
+            self.assertEqual(replies[1]["result"]["tempo"], 120)
+            self.assertTrue(replies[2]["result"]["max_bridge"]["reachable"])
+            self.assertEqual(replies[3]["result"]["tempo"], 130)
+            self.assertEqual(replies[4]["result"]["tempo"], 130)
+            self.assertIn("Tempo", replies[5]["error"])
+            self.assertTrue(replies[6]["result"]["bridge_attached"])
+            self.assertEqual(replies[7]["result"]["bridge_session_id"], "session-1")
+            self.assertEqual(surface.song.call_count, 5)
+            self.assertEqual(network, [
+                "info", "info", "find_device_session",
+                "info", "find_device_session", "get_current_patcher",
+            ])
+            for message in ("Client connected", "Invalid JSON", "Handler error", "Command error"):
+                self.assertTrue(any(message in line for line in surface.messages), message)
+        finally:
+            server.stop()
+        timer.return_value.stop.assert_called_once_with()
+        self.assertEqual(surface.violations, [])
+
+    @mock.patch("remote_script.LiveMCP.server.PORT", 0)
+    def test_fallback_rearms_on_main_thread_and_limits_work_per_tick(self):
+        surface = MainThreadSurface()
+        server = LiveMCPServer(surface)
+        with mock.patch.dict(sys.modules, {"Live": SimpleNamespace()}):
+            server.start()
+        try:
+            surface.messages.clear()
+            _, logged = self._worker(lambda: [server.log(str(i)) for i in range(4)])
+            logged.result(timeout=1)
+            self.assertEqual(surface.messages, [])
+            with mock.patch("remote_script.LiveMCP.server.time") as clock:
+                clock.monotonic.side_effect = [0, 0.006, 0.012]
+                surface.callbacks.pop(0)()
+            self.assertEqual(surface.messages, ["LiveMCP: 0", "LiveMCP: 1"])
+            surface.callbacks.pop(0)()
+            self.assertEqual(surface.messages, ["LiveMCP: " + str(i) for i in range(4)])
+        finally:
+            server.stop()
+        surface.callbacks.pop(0)()
+        self.assertEqual(surface.callbacks, [])
+        self.assertEqual(surface.violations, [])
+
     @mock.patch("remote_script.LiveMCP.server.socket.socket")
     def test_bind_failure_closes_socket_and_propagates(self, socket):
         server = LiveMCPServer(FakeControlSurface())
@@ -172,20 +313,79 @@ class ServerProtocolTests(unittest.TestCase):
 
     @mock.patch("remote_script.LiveMCP.server.RESPONSE_TIMEOUT", 0)
     def test_expired_write_cannot_run_on_a_later_tick(self):
-        surface = FakeControlSurface()
-        pending = []
-        surface.schedule_message = lambda delay, callback: pending.append(callback)
-        server = LiveMCPServer(surface)
+        server = LiveMCPServer(MainThreadSurface())
+        server._running = True
         edit = mock.Mock()
+        _, result = self._worker(lambda: server._run_on_main_thread(edit, {}))
         with self.assertRaises(LiveMCPError) as raised:
-            server._run_on_main_thread(edit, {})
+            result.result(timeout=1)
         self.assertEqual(raised.exception.code, "live/write-expired")
-        pending.pop()()
+        self.assertEqual(len(server._calls), 1)
+        server._drain()
+        self.assertFalse(server._calls)
         edit.assert_not_called()
 
+    @mock.patch("remote_script.LiveMCP.server.RESPONSE_TIMEOUT", 0)
+    def test_expired_read_is_a_plain_timeout(self):
+        surface = MainThreadSurface()
+        server = LiveMCPServer(surface)
+        server._running = True
+        _, result = self._worker(lambda: server._dispatch({"type": "get_session_info"}))
+        self.assertIsInstance(result.exception(timeout=1), TimeoutError)
+        server._drain()
+        surface.song.assert_not_called()
+
+    def test_main_thread_call_runs_without_scheduling(self):
+        surface = MainThreadSurface()
+        server = LiveMCPServer(surface)
+        result = server._dispatch({"type": "set_tempo", "params": {"tempo": 140}})
+        self.assertEqual(result, {"tempo": 140})
+        self.assertEqual(surface.callbacks, [])
+        self.assertFalse(server._calls)
+
+    def _queue_call(self, server, call):
+        queued = threading.Event()
+        enqueue = server._enqueue
+
+        def notify(*args, **kwargs):
+            enqueue(*args, **kwargs)
+            queued.set()
+
+        with mock.patch.object(server, "_enqueue", notify):
+            worker = self._worker(call)
+            self.assertTrue(queued.wait(timeout=1), "Timed out waiting for queued call")
+        return worker
+
+    def test_stop_releases_waiters_before_join_and_drops_late_work(self):
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                surface = MainThreadSurface()
+                server = LiveMCPServer(surface)
+                server._running = True
+                second = mock.Mock()
+                first = mock.Mock(return_value=second)
+                thread, result = self._queue_call(server, lambda: server._run_on_main_thread(first, {}))
+                server._client_threads.append(thread)
+                if deferred:
+                    server._drain()
+                    first.assert_called_once_with(surface, {})
+                server.stop()
+                self.assertFalse(thread.is_alive())
+                self.assertIsInstance(result.exception(timeout=1), RuntimeError)
+                if deferred:
+                    surface.callbacks.pop(0)()
+                else:
+                    first.assert_not_called()
+                second.assert_not_called()
+                _, late = self._worker(lambda: server.log("late"))
+                late.result(timeout=1)
+                self.assertFalse(server._calls)
+                self.assertEqual(surface.violations, [])
+
     @mock.patch("remote_script.LiveMCP.server.RESPONSE_TIMEOUT", 0.2)
-    def test_running_write_reports_uncertain_outcome(self):
-        surface = FakeControlSurface()
+    def _running_timeout(self, write):
+        server = LiveMCPServer(MainThreadSurface())
+        server._running = True
         started = threading.Event()
         release = threading.Event()
         edits = []
@@ -195,20 +395,26 @@ class ServerProtocolTests(unittest.TestCase):
             if release.wait(timeout=2):
                 edits.append(1)
 
-        def schedule(delay, callback):
-            self.worker = threading.Thread(target=callback)
-            self.worker.start()
-            self.assertTrue(started.wait(timeout=1))
+        def dispatch():
+            try:
+                return server._run_on_main_thread(edit, {}, write=write)
+            finally:
+                release.set()
 
-        surface.schedule_message = schedule
-        try:
-            with self.assertRaises(LiveMCPError) as raised:
-                LiveMCPServer(surface)._run_on_main_thread(edit, {})
-            self.assertTrue(raised.exception.details["may_have_completed"])
-        finally:
-            release.set()
-            self.worker.join(timeout=1)
+        _, result = self._queue_call(server, dispatch)
+        server._drain()
+        self.assertTrue(started.is_set())
         self.assertEqual(edits, [1])
+        return result.exception(timeout=1)
+
+    def test_running_write_reports_uncertain_outcome(self):
+        error = self._running_timeout(write=True)
+        self.assertIsInstance(error, LiveMCPError)
+        self.assertEqual(error.code, "live/outcome-unknown")
+        self.assertTrue(error.details["may_have_completed"])
+
+    def test_running_read_reports_plain_timeout(self):
+        self.assertIsInstance(self._running_timeout(write=False), TimeoutError)
 
     def test_stop_closes_client_sockets_and_joins_threads(self):
         server = LiveMCPServer(FakeControlSurface())
