@@ -52,6 +52,19 @@ class ReadmeDriftTests(unittest.TestCase):
     what the server exposes, and it silently rots every time a tool is added.
     """
 
+    def test_architecture_describes_live_and_max_threading(self):
+        root = Path(__file__).resolve().parents[1]
+        readme = (root / "README.md").read_text()
+        section = readme.split("## How It Works", 1)[1].split("## Design Notes", 1)[0]
+        diagram, details = section.split("```")[1:3]
+        for text in (diagram, details):
+            self.assertIn("Live reads and writes", text)
+            self.assertIn("selection snapshots", text)
+            self.assertIn("main thread", text)
+            self.assertIn("Max bridge I/O", text)
+            self.assertIn("socket workers", text)
+        self.assertNotIn("reads happen on the socket thread", section)
+
     def test_readme_tool_count_matches_registry(self):
         import re
 

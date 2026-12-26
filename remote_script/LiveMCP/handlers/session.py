@@ -124,10 +124,10 @@ def get_session_info(control_surface, params):
     }
 
 
-def get_livemcp_info(control_surface, params):
+def get_livemcp_info(control_surface, params, max_bridge=None):
     """Return transport capability information for the installed remote script."""
     server = getattr(control_surface, "_server", None)
-    max_bridge = (
+    max_bridge = max_bridge if max_bridge is not None else (
         server.get_max_bridge_info()
         if server is not None
         else {

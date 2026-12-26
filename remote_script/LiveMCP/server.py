@@ -3,18 +3,22 @@
 import json
 import socket
 import threading
-import traceback
 import time
+import traceback
+from collections import deque
 from concurrent.futures import Future, TimeoutError
 
 from .errors import LiveMCPError
-from .handlers import get_all_read_handlers, get_all_write_handlers
+from .handlers import MAX_READ, get_all_read_handlers, get_all_write_handlers
+from .handlers.max import MaxRequest, snapshot_selection
 from .max_bridge import MaxBridgeClient
 
 PORT = 9877
 RECV_SIZE = 8192
 RESPONSE_TIMEOUT = 14.0  # Leave time for the reply before the client's 15s deadline.
 MESSAGE_TERMINATOR = b"\n"
+DRAIN_INTERVAL_MS = 10
+DRAIN_BUDGET = 0.010
 
 
 class LiveMCPServer:
@@ -22,33 +26,105 @@ class LiveMCPServer:
 
     def __init__(self, control_surface):
         self._cs = control_surface
+        self._main_thread = threading.current_thread()
+        self._timer = None
+        self._calls = deque()
+        self._waiting = set()
+        self._call_lock = threading.Lock()
         self._server_socket = None
         self._server_thread = None
         self._client_threads = []
         self._client_sockets = []
         self._client_lock = threading.Lock()
         self._running = False
+        self._stopped = threading.Event()
         self._read_handlers = get_all_read_handlers()
         self._write_handlers = get_all_write_handlers()
         self._max_bridge = MaxBridgeClient()
 
     def log(self, msg):
-        self._cs.log_message("LiveMCP: " + str(msg))
+        if threading.current_thread() is self._main_thread:
+            try:
+                self._cs.log_message("LiveMCP: " + str(msg))
+            except Exception:
+                # Live stops the repeating timer if a callback raises.
+                pass
+        else:
+            self._enqueue(lambda: self.log(msg))
+
+    def _enqueue(self, task, response=None):
+        # Register the waiter and queue the call atomically with respect to stop().
+        with self._call_lock:
+            if not self._running:
+                if response is not None:
+                    raise RuntimeError("LiveMCP server stopped")
+                return
+            if response is not None:
+                self._waiting.add(response)
+            self._calls.append((task, response))
+
+    def _drain(self):
+        """Only the Live thread consumes the queue. Give it back after a short slice."""
+        if not self._calls or threading.current_thread() is not self._main_thread:
+            return
+        end = time.monotonic() + DRAIN_BUDGET
+        while self._calls:
+            task, response = self._calls.popleft()
+            try:
+                task()
+            except Exception as exc:
+                with self._call_lock:
+                    if response is not None and not response.done():
+                        response.set_exception(exc)
+                self.log("Queued task failed: " + traceback.format_exc())
+            if time.monotonic() >= end:
+                break
+
+    def _scheduled_drain(self):
+        if self._running:
+            self._drain()
+            self._cs.schedule_message(1, self._scheduled_drain)
+
+    def _start_drain(self):
+        try:
+            import Live
+            timer = Live.Base.Timer
+        except (ImportError, AttributeError):
+            self._cs.schedule_message(1, self._scheduled_drain)
+        else:
+            self._timer = timer(self._drain, DRAIN_INTERVAL_MS, repeat=True)
+            self._timer.start()
+
+    def _stop_drain(self):
+        self._stopped.set()
+        with self._call_lock:
+            self._running = False
+            self._calls.clear()
+            # This includes handlers waiting for a scheduled second step.
+            for response in self._waiting:
+                if not response.done():
+                    response.set_exception(RuntimeError("LiveMCP server stopped"))
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
 
     def start(self):
         """Start the TCP server on a background thread."""
+        self._main_thread = threading.current_thread()
         try:
             self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self._server_socket.settimeout(1.0)
             self._server_socket.bind(("127.0.0.1", PORT))
             self._server_socket.listen(5)
+            self._stopped = threading.Event()
             self._running = True
+            self._start_drain()
             self._server_thread = threading.Thread(target=self._accept_loop, daemon=True)
             self._server_thread.start()
             self.log("Server started on port {0}".format(PORT))
         except Exception as e:
-            self._running = False
+            self._stop_drain()
             if self._server_socket is not None:
                 self._server_socket.close()
                 self._server_socket = None
@@ -58,7 +134,7 @@ class LiveMCPServer:
 
     def stop(self):
         """Shut down the server and all client threads."""
-        self._running = False
+        self._stop_drain()
         if self._server_socket:
             try:
                 self._server_socket.close()
@@ -181,30 +257,39 @@ class LiveMCPServer:
         cmd_type = command.get("type", "")
         params = command.get("params", {})
 
-        # Read-only commands run on the socket thread
         if cmd_type in self._read_handlers:
             handler = self._read_handlers[cmd_type]
-            return handler(self._cs, params)
+            if cmd_type in MAX_READ:
+                stopped = self._stopped
+                selection = self._run_on_main_thread(snapshot_selection, {}, write=False)
+                return handler(MaxRequest(self, selection, stopped), params)
+            if cmd_type == "get_livemcp_info":
+                # The reply uses protocol constants and the probe, with no Live access.
+                return handler(None, params, max_bridge=self.get_max_bridge_info())
+            return self._run_on_main_thread(handler, params, write=False)
 
-        # Write commands run on Ableton's main thread
         if cmd_type in self._write_handlers:
             handler = self._write_handlers[cmd_type]
             return self._run_on_main_thread(handler, params)
 
         raise ValueError("Unknown command: {0}".format(cmd_type))
 
-    def _run_on_main_thread(self, handler, params):
-        """Schedule a handler on Ableton's main thread and wait for the result."""
+    def _run_on_main_thread(self, handler, params, write=True):
+        """Run inline on Live's thread, or queue a call and wait on the socket thread."""
         response = Future()
         deadline = time.monotonic() + RESPONSE_TIMEOUT
 
         def expired():
+            if not write:
+                return TimeoutError("Timed out waiting for Live.")
             return LiveMCPError(
                 "live/write-expired", "Command timed out before it started. No changes were made.",
                 {"may_have_completed": False},
             )
 
         def task(step=None):
+            if response.done():
+                return
             if step is None and not response.set_running_or_notify_cancel():
                 return
             if time.monotonic() >= deadline:
@@ -218,30 +303,40 @@ class LiveMCPServer:
                     return
                 response.set_result(result)
             except Exception as e:
-                self.log("Handler error: {0}\n{1}".format(e, traceback.format_exc()))
                 response.set_exception(e)
+                self.log("Handler error: " + traceback.format_exc())
 
-        try:
-            self._cs.schedule_message(0, task)
-        except AssertionError:
-            # Already on main thread
+        on_main = threading.current_thread() is self._main_thread
+        if on_main:
             task()
+        else:
+            self._enqueue(task, response)
 
         try:
             return response.result(timeout=max(0, deadline - time.monotonic()))
         except TimeoutError:
-            if response.cancel():
+            with self._call_lock:
+                cancelled = response.cancel()
+            if cancelled:
                 raise expired() from None
             if response.done():
                 # Includes a TimeoutError from the handler itself.
                 return response.result()
+            if not write:
+                raise expired() from None
             raise LiveMCPError(
                 "live/outcome-unknown", "Command still running. Check Live before retrying.",
                 {"may_have_completed": True},
             ) from None
+        finally:
+            if not on_main:
+                with self._call_lock:
+                    self._waiting.discard(response)
 
     def get_max_bridge_info(self):
         """Return local Max bridge capability metadata."""
+        if self._stopped.is_set():
+            raise RuntimeError("LiveMCP server stopped")
         return self._max_bridge.get_info()
 
     def get_max_bridge_client(self):
