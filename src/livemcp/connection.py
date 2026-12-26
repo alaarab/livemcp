@@ -126,9 +126,12 @@ class AbletonConnection:
             ) from exc
 
     def _receive_response(self, expected_request_id: int, deadline: float) -> dict:
+        sock = self._socket
+        if sock is None:
+            raise ConnectionError("Not connected to Ableton")
         while MESSAGE_TERMINATOR not in self._recv_buffer:
             remaining = _remaining(deadline)
-            ready, _, _ = select.select([self._socket], [], [], min(remaining, 2.0))
+            ready, _, _ = select.select([sock], [], [], min(remaining, 2.0))
             if not ready:
                 # No newline yet — try parsing what we have (legacy compat)
                 if self._recv_buffer.strip():
@@ -138,8 +141,8 @@ class AbletonConnection:
                     except (json.JSONDecodeError, ValueError):
                         pass
                 continue
-            self._socket.settimeout(_remaining(deadline))
-            chunk = self._socket.recv(RECV_SIZE)
+            sock.settimeout(_remaining(deadline))
+            chunk = sock.recv(RECV_SIZE)
             if not chunk:
                 raise ConnectionError("Remote script closed the connection")
             self._recv_buffer += chunk
