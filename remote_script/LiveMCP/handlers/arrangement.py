@@ -159,8 +159,16 @@ def set_arrangement_overdub(control_surface, params):
 def trigger_back_to_arrangement(control_surface, params):
     """Trigger back to arrangement (deactivate session clip playback)."""
     song = control_surface.song()
-    song.back_to_arranger = True
-    return {"triggered": True}
+    song.back_to_arranger = False
+
+    # Live applies this with its next audio round, which can take several ticks under load.
+    def verify(ticks=5):
+        waiting = song.back_to_arranger
+        if waiting and ticks:
+            return lambda: verify(ticks - 1)
+        return {"triggered": not waiting}
+
+    return verify
 
 
 READ_HANDLERS = {

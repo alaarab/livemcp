@@ -245,14 +245,25 @@ def set_loop_region(control_surface, params):
     }
 
 
+def _after_playhead_moves(song, before, target, step, ticks=5):
+    """Run step once Live has moved the playhead, which takes several ticks under load."""
+    if ticks and song.current_song_time == before != target:
+        return lambda: _after_playhead_moves(song, before, target, step, ticks - 1)
+    return step()
+
+
 def set_song_time(control_surface, params):
     """Set the current song time (playhead position)."""
     time = params.get("time")
     if time is None:
         raise ValueError("Missing required parameter: time")
     song = control_surface.song()
-    song.current_song_time = float(time)
-    return {"current_song_time": song.current_song_time}
+    before, target = song.current_song_time, float(time)
+    song.current_song_time = target
+    # Live moves the playhead on a later tick. Answer after that, so that a
+    # following create_locator acts on the new position.
+    return lambda: _after_playhead_moves(
+        song, before, target, lambda: {"current_song_time": song.current_song_time})
 
 
 def continue_playing(control_surface, params):
@@ -350,13 +361,25 @@ def set_midi_recording_quantization(control_surface, params):
     return {"midi_recording_quantization": int(value)}
 
 
+_LAUNCH_SUBDIVISIONS = (
+    "None", "8 Bars", "4 Bars", "2 Bars", "1 Bar", "1/2", "1/2T",
+    "1/4", "1/4T", "1/8", "1/8T", "1/16", "1/16T", "1/32",
+)
+
+
 def set_clip_trigger_quantization(control_surface, params):
     """Set the clip trigger quantization value."""
     value = params.get("value")
     if value is None:
         raise ValueError("Missing required parameter: value")
-    control_surface.song().clip_trigger_quantization = int(value)
-    return {"clip_trigger_quantization": int(value)}
+    if isinstance(value, str) and value.isdecimal():
+        value = int(value)
+    if isinstance(value, bool) or value not in range(len(_LAUNCH_SUBDIVISIONS)):
+        raise ValueError("Launch quantization must be an integer from 0 to 13")
+    song = control_surface.song()
+    song.clip_trigger_quantization = int(value)
+    observed = int(song.clip_trigger_quantization)
+    return {"clip_trigger_quantization": observed, "subdivision": _LAUNCH_SUBDIVISIONS[observed]}
 
 
 def trigger_record(control_surface, params):
@@ -741,18 +764,15 @@ def create_locator(control_surface, params):
     playhead, then call create_locator in a separate command.
     """
     song = control_surface.song()
-    before_count = len(song.cue_points)
+    if song.is_cue_point_selected():
+        return {"created": False, "playhead_time": song.current_song_time}
+    before = {cue.time for cue in song.cue_points}
     song.set_or_delete_cue()
-    after_count = len(song.cue_points)
-    created = after_count > before_count
-
-    if not created:
-        # Toggle deleted an existing cue at this position; call again to re-create
-        song.set_or_delete_cue()
-        after_count = len(song.cue_points)
-        created = after_count > before_count
-
-    return {"created": created, "playhead_time": song.current_song_time}
+    added = [cue.time for cue in song.cue_points if cue.time not in before]
+    result = {"created": len(added) == 1, "playhead_time": song.current_song_time}
+    if result["created"]:
+        result["locator_time"] = added[0]
+    return result
 
 
 def delete_locator(control_surface, params):
@@ -773,6 +793,7 @@ def delete_locator(control_surface, params):
     if song.is_playing:
         return {"deleted": False, "time": target_time,
                 "message": "Stop playback before deleting a locator."}
+    before = song.current_song_time
     song.current_song_time = target_time
 
     def delete_at_target():
@@ -792,7 +813,7 @@ def delete_locator(control_surface, params):
             result["message"] = "Could not verify locator deletion. Check the cue points."
         return result
 
-    return delete_at_target
+    return lambda: _after_playhead_moves(song, before, target_time, delete_at_target)
 
 
 def get_view_state(control_surface, params):

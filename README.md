@@ -342,7 +342,7 @@ These are meant for controller-style reads where a client wants stable Ableton s
 | `get_notes_extended` | Notes with probability, velocity deviation, release velocity |
 | `add_notes_extended` | Add notes with full MidiNoteSpecification params |
 | `modify_notes` | Modify existing notes in place |
-| `replace_all_notes` | Atomic note replacement (clear + add in one call) |
+| `replace_all_notes` | Replace the full note list. Notes kept at the same pitch and start time keep their expression. Removed notes lose it. |
 | `remove_notes_extended` | Remove notes by pitch/time range |
 | `get_clip_envelope` / `insert_clip_envelope_step` / `clear_clip_envelope` / `clear_all_clip_envelopes` | Automation envelopes |
 

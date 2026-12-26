@@ -457,8 +457,9 @@ def set_clip_trigger_quantization(value: int) -> str:
     """Set the clip trigger (launch) quantization.
 
     Args:
-        value: Quantization enum value (0=None, 1=1/8, 2=1/4, 3=1/2, 4=1 Bar,
-               5=2 Bars, 6=4 Bars, 7=8 Bars).
+        value: 0=None, 1=8 Bars, 2=4 Bars, 3=2 Bars, 4=1 Bar, 5=1/2, 6=1/2T,
+               7=1/4, 8=1/4T, 9=1/8, 10=1/8T, 11=1/16, 12=1/16T, 13=1/32.
+               T means triplet.
     """
     result = get_connection().send_command("set_clip_trigger_quantization", {"value": value})
     return json.dumps(result)
@@ -1038,8 +1039,9 @@ def create_locator() -> str:
     """Create a cue point (locator) at the current playhead position.
 
     IMPORTANT: You must call set_song_time first to position the playhead
-    at the desired location, then call create_locator. The locator is
-    always created at the playhead position, not at an arbitrary time.
+    at the desired location, then call create_locator. Live may snap the
+    locator to the grid. The new locator's actual position in beats is
+    returned as locator_time. Existing locators stay unchanged.
     """
     result = get_connection().send_command("create_locator", {})
     return json.dumps(result)

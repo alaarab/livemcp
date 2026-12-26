@@ -368,6 +368,8 @@ def duplicate_clip(control_surface, params):
             target_clip_index, len(target_track.clip_slots) - 1))
 
     target_slot = target_track.clip_slots[target_clip_index]
+    if target_slot.has_clip and params.get("overwrite") is not True:
+        raise ValueError("Destination already contains a clip. Use overwrite=True to replace it.")
     slot.duplicate_clip_to(target_slot)
     return {
         "track_index": int(params["track_index"]),
@@ -771,6 +773,19 @@ def clear_all_clip_envelopes(control_surface, params):
     }
 
 
+def _note_values(note):
+    return {
+        "pitch": note.pitch,
+        "start_time": note.start_time,
+        "duration": note.duration,
+        "velocity": note.velocity,
+        "mute": note.mute,
+        "probability": note.probability,
+        "velocity_deviation": note.velocity_deviation,
+        "release_velocity": note.release_velocity,
+    }
+
+
 def get_notes_extended(control_surface, params):
     """Get all MIDI notes with extended properties (probability, velocity deviation, release velocity)."""
     song = control_surface.song()
@@ -780,24 +795,10 @@ def get_notes_extended(control_surface, params):
         raise ValueError("No clip in track {0}, slot {1}".format(
             params["track_index"], params["clip_index"]))
 
-    notes = _all_notes(clip)
-    result = []
-    for note in notes:
-        result.append({
-            "pitch": note.pitch,
-            "start_time": note.start_time,
-            "duration": note.duration,
-            "velocity": note.velocity,
-            "mute": note.mute,
-            "probability": note.probability,
-            "velocity_deviation": note.velocity_deviation,
-            "release_velocity": note.release_velocity,
-        })
-
     return {
         "track_index": int(params["track_index"]),
         "clip_index": int(params["clip_index"]),
-        "notes": result,
+        "notes": [_note_values(note) for note in _all_notes(clip)],
     }
 
 
@@ -1036,8 +1037,53 @@ def set_clip_fades(control_surface, params):
     }
 
 
+def _remove_note_subset(clip, notes, ids):
+    if not ids:
+        return
+    if hasattr(clip, "remove_notes_by_id"):
+        clip.remove_notes_by_id(tuple(ids))
+    elif len(ids) == len(notes):
+        _remove_all_notes(clip)
+    else:
+        # On range-only Live versions, stop before the next retained onset.
+        next_start = {}
+        for note in sorted(notes, key=lambda n: n.start_time, reverse=True):
+            if note.note_id in ids:
+                end = next_start.get(note.pitch, note.start_time + note.duration)
+                clip.remove_notes_extended(from_pitch=note.pitch, pitch_span=1,
+                                           from_time=note.start_time, time_span=end - note.start_time)
+            else:
+                next_start[note.pitch] = note.start_time
+
+
+def _apply_note_values(clip, notes, updates):
+    for note in notes:
+        for field, value in updates.get(note.note_id, {}).items():
+            if getattr(note, field) != value:
+                setattr(note, field, value)
+    clip.apply_note_modifications(notes)
+
+
+def _check_note_overlaps(notes, batch):
+    # Two retained spans can already overlap. A new or resized span must
+    # clear every other note on its pitch, including longer, earlier notes.
+    existing = {(n.pitch, n.start_time, n.duration) for n in notes}
+    ends = {}
+    changed_ends = {}
+    for (pitch, start), values in sorted(batch.items()):
+        duration = values["duration"]
+        retained = (pitch, start, duration) in existing
+        limits = changed_ends if retained else ends
+        if pitch in limits and start < limits[pitch]:
+            raise ValueError("Notes on pitch {} overlap at beat {}".format(pitch, start))
+        end = start + duration
+        ends[pitch] = max(end, ends.get(pitch, end))
+        if not retained:
+            changed_ends[pitch] = end
+
+
 def replace_all_notes(control_surface, params):
-    """Atomically replace all MIDI notes in a clip."""
+    """Replace the full note list, editing matching notes by ID."""
     from Live.Clip import MidiNoteSpecification
     song = control_surface.song()
     track, slot, clip = _get_track_and_clip(song, params)
@@ -1050,7 +1096,7 @@ def replace_all_notes(control_surface, params):
     if not isinstance(notes_data, list):
         raise ValueError("Expected a list of notes")
 
-    specs = []
+    batch = {}
     for index, note in enumerate(notes_data):
         if not isinstance(note, dict) or not {"pitch", "start_time", "duration"} <= note.keys():
             raise ValueError("Note {} requires pitch, start_time and duration".format(index))
@@ -1065,38 +1111,71 @@ def replace_all_notes(control_surface, params):
                 and math.isfinite(duration) and duration > 0 and 0 <= velocity <= 127
                 and 0 <= probability <= 1 and -127 <= deviation <= 127 and 0 <= release <= 127):
             raise ValueError("Invalid values for note {}".format(index))
-        specs.append(MidiNoteSpecification(
+        key = (int(pitch), start)
+        batch[key] = dict(
             pitch=int(pitch), start_time=start, duration=duration, velocity=velocity,
             mute=bool(note.get("mute", False)), probability=probability,
             velocity_deviation=deviation, release_velocity=release,
-        ))
+        )
 
     notes = _all_notes(clip)
-    originals = tuple(
-        MidiNoteSpecification(
-            pitch=n.pitch, start_time=n.start_time, duration=n.duration, velocity=n.velocity,
-            mute=n.mute, probability=n.probability, velocity_deviation=n.velocity_deviation,
-            release_velocity=n.release_velocity,
-        )
-        for n in notes
-    )
-    _remove_all_notes(clip, notes)
+    _check_note_overlaps(notes, batch)
+    removed = {}
+    kept_ids = set()
+    edits = {}
+    previous = {}
+    for note in notes:
+        values = batch.pop((note.pitch, note.start_time), None)
+        original = _note_values(note)
+        if values is None:
+            removed[note.note_id] = MidiNoteSpecification(**original)
+            continue
+        kept_ids.add(note.note_id)
+        if original != values:
+            edits[note.note_id] = values
+            previous[note.note_id] = original
+
+    additions = tuple(MidiNoteSpecification(**values) for values in batch.values())
+    editing = adding = False
     try:
-        if specs:
-            clip.add_new_notes(tuple(specs))
-    except Exception:
-        # Live may have inserted part of the batch before raising.
+        _remove_note_subset(clip, notes, removed)
+        if edits:
+            # Live ignores the entire vector if it contains a deleted ID.
+            if removed:
+                notes = _all_notes(clip)
+            editing = True
+            _apply_note_values(clip, notes, edits)
+        if additions:
+            adding = True
+            clip.add_new_notes(additions)
+    except Exception as error:
+        warning = " Per-note expression on removed notes could not be restored."
+        missing = tuple(removed.values())
         try:
-            _remove_all_notes(clip)
-            if originals:
-                clip.add_new_notes(originals)
+            current = _all_notes(clip)
+            present = {note.note_id for note in current}
+            if not adding:
+                # Removal itself can fail partway through the list.
+                missing = tuple(spec for key, spec in removed.items() if key not in present)
+            try:
+                if adding:
+                    # A partial insertion can reuse an ID that was just removed.
+                    _remove_note_subset(clip, current, present - kept_ids)
+                if editing:
+                    _apply_note_values(clip, notes, previous)
+            finally:
+                if missing:
+                    clip.add_new_notes(missing)
         except Exception as restore_error:
-            raise RuntimeError("Note replacement and restoration both failed") from restore_error
+            raise RuntimeError("{} Recovery failed. {}{}".format(
+                error, restore_error, warning if missing else "")) from error
+        if missing:
+            raise RuntimeError(str(error) + warning) from error
         raise
     return {
         "track_index": int(params["track_index"]),
         "clip_index": int(params["clip_index"]),
-        "notes_replaced": len(notes_data),
+        "notes_replaced": len(kept_ids) + len(additions),
     }
 
 
