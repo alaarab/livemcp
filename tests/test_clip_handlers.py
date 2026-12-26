@@ -245,20 +245,58 @@ class ClipTests(unittest.TestCase):
         self.assertEqual(clips.get_notes_extended(self.surface, self.params), before)
         self.assertIs(clip.notes[0], untouched)
 
-    def test_overlaps_are_allowed_and_last_duplicate_wins(self):
+    def test_touching_notes_are_allowed_and_last_duplicate_wins(self):
         original = self.clip.notes[0]
         original.expression = {"pressure": (0, 127)}
         self.clip.apply_note_modifications = mock.Mock()
-        notes = [{"pitch": 48, "start_time": 1, "duration": 0.25},
+        notes = [{"pitch": 48, "start_time": 1, "duration": 0.75},
                  {"pitch": 48, "start_time": 1.25, "duration": 1},
-                 {"pitch": 48, "start_time": 1, "duration": 0.75},
+                 {"pitch": 48, "start_time": 1, "duration": 0.25},
                  {"pitch": 48, "start_time": 1.25, "duration": 2}]
         result = clips.replace_all_notes(self.surface, dict(self.params, notes=notes))
         self.assertEqual(result["notes_replaced"], 2)
         self.assertEqual([(n.start_time, n.duration) for n in self.clip.notes],
-                         [(1, 0.75), (1.25, 2)])
+                         [(1, 0.25), (1.25, 2)])
         self.assertIs(self.clip.notes[0], original)
         self.assertEqual(original.expression, {"pressure": (0, 127)})
+
+    def test_overlap_is_rejected_before_any_write(self):
+        original = self.clip.notes[0]
+        original.expression = {"pressure": (0, 127)}
+        self.clip.notes.append(NS(**dict(vars(original), note_id=2, start_time=3)))
+        self.clip.apply_note_modifications = mock.Mock()
+        self.clip.add_new_notes = mock.Mock()
+        before = clips.get_notes_extended(self.surface, self.params)
+        retained = {"pitch": 48, "start_time": 1, "duration": 0.5, "velocity": 99}
+        for notes in (
+            [retained, dict(retained, start_time=0, duration=2)],
+            [retained, dict(retained, start_time=1.25)],
+            [dict(retained, start_time=4), dict(retained, start_time=4.25)],
+            [dict(retained, duration=3), dict(retained, start_time=3)],
+        ):
+            with self.subTest(notes=notes), self.assertRaisesRegex(ValueError, "overlap"):
+                clips.replace_all_notes(self.surface, dict(self.params, notes=notes))
+            self.assertEqual(clips.get_notes_extended(self.surface, self.params), before)
+            self.assertIs(self.clip.notes[0], original)
+            self.assertEqual(original.expression, {"pressure": (0, 127)})
+            self.assertEqual(self.clip.removals, 0)
+            self.clip.apply_note_modifications.assert_not_called()
+            self.clip.add_new_notes.assert_not_called()
+
+    def test_retained_overlap_can_remain_but_cannot_hide_a_new_overlap(self):
+        original = self.clip.notes[0]
+        original.duration = 3
+        self.clip.notes.append(NS(**dict(vars(original), note_id=2, start_time=2, duration=0.5)))
+        notes = clips.get_notes_extended(self.surface, self.params)["notes"]
+        notes.append({"pitch": 49, "start_time": 2, "duration": 1})
+        clips.replace_all_notes(self.surface, dict(self.params, notes=notes))
+        self.assertIs(self.clip.notes[0], original)
+        self.assertEqual(self.clip.removals, 0)
+        self.assertEqual(len(self.clip.notes), 3)
+        notes.append({"pitch": 48, "start_time": 3, "duration": 1})
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            clips.replace_all_notes(self.surface, dict(self.params, notes=notes))
+        self.assertEqual(len(self.clip.notes), 3)
 
     def test_tool_explains_when_expression_is_lost(self):
         description = " ".join(clip_tools.replace_all_notes.__doc__.split())

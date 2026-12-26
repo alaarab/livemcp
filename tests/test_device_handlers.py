@@ -327,14 +327,56 @@ class ReplaceDeviceTests(unittest.TestCase):
         self.assertIn("replace_device(", instructions)
         self.assertNotIn("delete_device(", instructions)
 
+    def test_preset_swap_can_keep_device_identity(self):
+        class Plugin(StrictDevice):
+            _ALLOWED = StrictDevice._ALLOWED | {"selected_preset_index"}
+
+        for field in ("name", "class_name", "selected_preset_index", "value"):
+            with self.subTest(field=field):
+                surface, track, browser = _swap_rig()
+                device = Plugin("Gain", [FakeParameter("Level", 0.25)])
+                device.selected_preset_index = 0
+                track.devices[1] = device
+
+                def load_item(item):
+                    self.assertIs(browser.hotswap_target, device)
+                    if field == "value":
+                        device.parameters[0].value = 0.75
+                    elif field == "selected_preset_index":
+                        device.selected_preset_index = 1
+                    else:
+                        setattr(device, field, "Updated")
+
+                browser.load_item = load_item
+                result = device_handlers.replace_device(
+                    surface, {"track_index": 0, "device_index": 1, "uri": "My Gain v2.amxd"})
+                self.assertTrue(result["in_place"])
+                self.assertEqual(result["replaced_device"], "Gain")
+                self.assertEqual(result["device_name"], device.name)
+                self.assertIs(track.devices[1], device)
+                self.assertIsNone(browser.hotswap_target)
+
     def test_declined_load_is_not_a_swap(self):
         surface, track, browser = _swap_rig()
         before = list(track.devices)
         browser.decline_load = True
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "could not be confirmed"):
             device_handlers.replace_device(
                 surface, {"track_index": 0, "device_index": 1, "uri": "My Gain v2.amxd"})
         self.assertEqual(track.devices, before)
+        self.assertIsNone(browser.hotswap_target)
+
+    def test_selection_change_does_not_confirm_a_declined_preset(self):
+        surface, track, browser = _swap_rig()
+        browser.decline_load = True
+
+        def select_device(device):
+            device.parameters[0].value = 0.5
+
+        surface.song().view.select_device = select_device
+        with self.assertRaisesRegex(ValueError, "could not be confirmed"):
+            device_handlers.replace_device(
+                surface, {"track_index": 0, "device_index": 1, "uri": "My Gain v2.amxd"})
         self.assertIsNone(browser.hotswap_target)
 
     def test_failed_or_redirected_move_preserves_original_chain(self):

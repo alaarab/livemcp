@@ -1064,6 +1064,24 @@ def _apply_note_values(clip, notes, updates):
     clip.apply_note_modifications(notes)
 
 
+def _check_note_overlaps(notes, batch):
+    # Two retained spans can already overlap. A new or resized span must
+    # clear every other note on its pitch, including longer, earlier notes.
+    existing = {(n.pitch, n.start_time, n.duration) for n in notes}
+    ends = {}
+    changed_ends = {}
+    for (pitch, start), values in sorted(batch.items()):
+        duration = values["duration"]
+        retained = (pitch, start, duration) in existing
+        limits = changed_ends if retained else ends
+        if pitch in limits and start < limits[pitch]:
+            raise ValueError("Notes on pitch {} overlap at beat {}".format(pitch, start))
+        end = start + duration
+        ends[pitch] = max(end, ends.get(pitch, end))
+        if not retained:
+            changed_ends[pitch] = end
+
+
 def replace_all_notes(control_surface, params):
     """Replace the full note list, editing matching notes by ID."""
     from Live.Clip import MidiNoteSpecification
@@ -1101,6 +1119,7 @@ def replace_all_notes(control_surface, params):
         )
 
     notes = _all_notes(clip)
+    _check_note_overlaps(notes, batch)
     removed = {}
     kept_ids = set()
     edits = {}

@@ -48,10 +48,40 @@ class PlaybackTests(unittest.TestCase):
             self.assertEqual((original.name, original.time), ("Chorus", 8))
         song.set_or_delete_cue.assert_called_once_with()
 
+    def test_song_time_is_answered_after_live_moved_the_playhead(self):
+        song = self.song
+        song.current_song_time = 0
+        verify = session_handlers.set_song_time(self.surface, {"time": 12.5})
+        self.assertTrue(callable(verify))
+        song.current_song_time = 12
+        self.assertEqual(verify(), {"current_song_time": 12})
+
+    def test_create_locator_reports_grid_position_between_existing_cues(self):
+        song = self.song
+        song.current_song_time = 12.7
+        song.cue_points = [SimpleNamespace(time=8), SimpleNamespace(time=16)]
+        song.is_cue_point_selected = lambda: False
+        song.set_or_delete_cue = lambda: song.cue_points.insert(1, SimpleNamespace(time=12))
+        result = session_handlers.create_locator(self.surface, {})
+        self.assertTrue(result["created"])
+        self.assertEqual(result["playhead_time"], 12.7)
+        self.assertEqual(result["locator_time"], 12)
+        self.assertIn("grid", session.create_locator.__doc__)
+
     def test_back_to_arrangement_clears_session_override(self):
-        result = arrangement.trigger_back_to_arrangement(self.surface, {})
+        verify = arrangement.trigger_back_to_arrangement(self.surface, {})
         self.assertFalse(self.song.back_to_arranger)
-        self.assertTrue(result["triggered"])
+        self.assertTrue(verify()["triggered"])
+
+    def test_back_to_arrangement_reads_only_after_live_applies_the_write(self):
+        self.song = mock.Mock()
+        override = mock.PropertyMock(return_value=True)
+        type(self.song).back_to_arranger = override
+        verify = arrangement.trigger_back_to_arrangement(self.surface, {})
+        override.assert_called_once_with(False)
+        override.return_value = False
+        self.assertTrue(verify()["triggered"])
+        self.assertEqual(override.call_args_list, [mock.call(False), mock.call()])
 
     @mock.patch.object(mixer, "get_connection")
     def test_crossfade_routes_match_live(self, connection):
@@ -120,7 +150,8 @@ class PlaybackTests(unittest.TestCase):
         type(self.song).back_to_arranger = mock.PropertyMock(return_value=True)
         type(self.song).clip_trigger_quantization = mock.PropertyMock(return_value=9)
         type(self.song.tracks[0].mixer_device).crossfade_assign = mock.PropertyMock(return_value=2)
-        self.assertFalse(arrangement.trigger_back_to_arrangement(self.surface, {})["triggered"])
+        verify = arrangement.trigger_back_to_arrangement(self.surface, {})
+        self.assertFalse(verify()["triggered"])
         result = session_handlers.set_clip_trigger_quantization(self.surface, {"value": 1})
         self.assertEqual(result["clip_trigger_quantization"], 9)
         self.assertEqual(result["subdivision"], "1/8")

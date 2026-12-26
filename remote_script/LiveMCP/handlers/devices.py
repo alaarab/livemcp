@@ -725,6 +725,12 @@ def move_device(control_surface, params):
     }
 
 
+def _device_state(device):
+    """Snapshot values that can change when Live loads a preset in place."""
+    return (device.name, device.class_name, getattr(device, "selected_preset_index", None),
+            tuple(parameter.value for parameter in device.parameters))
+
+
 def replace_device(control_surface, params):
     """Swap a track's device for a browser item, keeping its chain position.
 
@@ -743,22 +749,27 @@ def replace_device(control_surface, params):
 
     browser = control_surface.application().browser
     item = resolve_browser_item(browser, uri, control_surface.log_message)
-    old_name = device.name
     before = list(track.devices)
 
     song.view.selected_track = track
     song.view.select_device(device)
     browser.hotswap_target = device
     try:
+        old_state = _device_state(device)
         browser.load_item(item)
     finally:
         browser.hotswap_target = None
 
     after = list(track.devices)
     added = [d for d in after if d not in before]
-    if len(added) != 1:
+    if after == before:
+        new_device = after[device_index]
+        if _device_state(new_device) == old_state:
+            raise ValueError("Device replacement could not be confirmed. Check the device in Live.")
+    elif len(added) == 1:
+        new_device = added[0]
+    else:
         raise ValueError("Expected one new device on the track, found {0}".format(len(added)))
-    new_device = added[0]
     expected = before[:]
     expected[device_index] = new_device
     in_place = len(after) == len(before)
@@ -792,7 +803,7 @@ def replace_device(control_surface, params):
     return {
         "track_index": track_index,
         "device_index": device_index,
-        "replaced_device": old_name,
+        "replaced_device": old_state[0],
         "device_name": new_device.name,
         "item_name": item.name,
         "in_place": in_place,

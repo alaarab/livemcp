@@ -252,7 +252,9 @@ def set_song_time(control_surface, params):
         raise ValueError("Missing required parameter: time")
     song = control_surface.song()
     song.current_song_time = float(time)
-    return {"current_song_time": song.current_song_time}
+    # Live moves the playhead on its next tick. Answer after that, so that a
+    # following create_locator acts on the new position.
+    return lambda: {"current_song_time": song.current_song_time}
 
 
 def continue_playing(control_surface, params):
@@ -755,9 +757,13 @@ def create_locator(control_surface, params):
     song = control_surface.song()
     if song.is_cue_point_selected():
         return {"created": False, "playhead_time": song.current_song_time}
-    before_count = len(song.cue_points)
+    before = {cue.time for cue in song.cue_points}
     song.set_or_delete_cue()
-    return {"created": len(song.cue_points) > before_count, "playhead_time": song.current_song_time}
+    added = [cue.time for cue in song.cue_points if cue.time not in before]
+    result = {"created": len(added) == 1, "playhead_time": song.current_song_time}
+    if result["created"]:
+        result["locator_time"] = added[0]
+    return result
 
 
 def delete_locator(control_surface, params):

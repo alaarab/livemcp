@@ -1039,8 +1039,9 @@ def create_locator() -> str:
     """Create a cue point (locator) at the current playhead position.
 
     IMPORTANT: You must call set_song_time first to position the playhead
-    at the desired location, then call create_locator. An existing locator
-    there stays unchanged and returns created=false.
+    at the desired location, then call create_locator. Live may snap the
+    locator to the grid. The new locator's actual position in beats is
+    returned as locator_time. Existing locators stay unchanged.
     """
     result = get_connection().send_command("create_locator", {})
     return json.dumps(result)

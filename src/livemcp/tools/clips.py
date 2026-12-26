@@ -819,6 +819,7 @@ def replace_all_notes(track_index: int, clip_index: int, notes: list) -> str:
     Notes kept at the same pitch and start time keep their expression.
     Omitted notes are removed. Removed notes lose their expression, even
     if recovery restores their other values. The last duplicate wins.
+    Notes on the same pitch may touch. New overlaps are rejected.
 
     Args:
         track_index: Zero-based index of the track.

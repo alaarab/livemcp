@@ -160,7 +160,11 @@ def trigger_back_to_arrangement(control_surface, params):
     """Trigger back to arrangement (deactivate session clip playback)."""
     song = control_surface.song()
     song.back_to_arranger = False
-    return {"triggered": not song.back_to_arranger}
+
+    def verify():
+        return {"triggered": not song.back_to_arranger}
+
+    return verify
 
 
 READ_HANDLERS = {
