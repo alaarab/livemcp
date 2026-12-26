@@ -245,16 +245,25 @@ def set_loop_region(control_surface, params):
     }
 
 
+def _after_playhead_moves(song, before, target, step, ticks=5):
+    """Run step once Live has moved the playhead, which takes several ticks under load."""
+    if ticks and song.current_song_time == before != target:
+        return lambda: _after_playhead_moves(song, before, target, step, ticks - 1)
+    return step()
+
+
 def set_song_time(control_surface, params):
     """Set the current song time (playhead position)."""
     time = params.get("time")
     if time is None:
         raise ValueError("Missing required parameter: time")
     song = control_surface.song()
-    song.current_song_time = float(time)
-    # Live moves the playhead on its next tick. Answer after that, so that a
+    before, target = song.current_song_time, float(time)
+    song.current_song_time = target
+    # Live moves the playhead on a later tick. Answer after that, so that a
     # following create_locator acts on the new position.
-    return lambda: {"current_song_time": song.current_song_time}
+    return lambda: _after_playhead_moves(
+        song, before, target, lambda: {"current_song_time": song.current_song_time})
 
 
 def continue_playing(control_surface, params):
@@ -784,6 +793,7 @@ def delete_locator(control_surface, params):
     if song.is_playing:
         return {"deleted": False, "time": target_time,
                 "message": "Stop playback before deleting a locator."}
+    before = song.current_song_time
     song.current_song_time = target_time
 
     def delete_at_target():
@@ -803,7 +813,7 @@ def delete_locator(control_surface, params):
             result["message"] = "Could not verify locator deletion. Check the cue points."
         return result
 
-    return delete_at_target
+    return lambda: _after_playhead_moves(song, before, target_time, delete_at_target)
 
 
 def get_view_state(control_surface, params):

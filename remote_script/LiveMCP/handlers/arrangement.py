@@ -161,8 +161,12 @@ def trigger_back_to_arrangement(control_surface, params):
     song = control_surface.song()
     song.back_to_arranger = False
 
-    def verify():
-        return {"triggered": not song.back_to_arranger}
+    # Live applies this with its next audio round, which can take several ticks under load.
+    def verify(ticks=5):
+        waiting = song.back_to_arranger
+        if waiting and ticks:
+            return lambda: verify(ticks - 1)
+        return {"triggered": not waiting}
 
     return verify
 
